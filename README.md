@@ -1,407 +1,417 @@
-<img src="https://user-images.githubusercontent.com/983924/156430531-6193e187-7400-436b-81c6-f86862783ea5.svg#gh-light-mode-only" width="240"/>
-<img src="https://user-images.githubusercontent.com/983924/156430660-9d5bd555-dcfd-47e2-ba70-54294c20c1b4.svg#gh-dark-mode-only" width="240"/>
+<img src="https://user-images.githubusercontent.com/983924/156430531-6193e187-7400-436b-81c6-f86862783ea5.svg#gh-light-mode-only" width="240" alt="Hetty"/>
+<img src="https://user-images.githubusercontent.com/983924/156430660-9d5bd555-dcfd-47e2-ba70-54294c20c1b4.svg#gh-dark-mode-only" width="240" alt="Hetty"/>
 
-[![Documentation](https://img.shields.io/badge/hetty-docs-25ae8f)](https://hetty.xyz/)
-[![License](https://img.shields.io/github/license/dstotijn/hetty?color=25ae8f)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-25ae8f)](LICENSE)
+[![Upstream: dstotijn/hetty](https://img.shields.io/badge/upstream-dstotijn%2Fhetty-25ae8f)](https://github.com/dstotijn/hetty)
+[![Upstream docs](https://img.shields.io/badge/docs-hetty.xyz-25ae8f)](https://hetty.xyz/docs)
 
-> **This is an extended fork of [dstotijn/hetty](https://github.com/dstotijn/hetty).**
-> Upstream Hetty is a Burp-Suite-style HTTP intercepting proxy. This fork keeps
-> all of that and grows it into a single-binary offensive platform: it folds in
-> an attack-surface engine (Sn1per / reNgine / Osmedeus style), native recon,
-> a nuclei-compatible template scanner, continuous monitoring, distributed
-> fan-out scanning, pluggable cloud save backends, optional Metasploit
-> auto-exploitation, an AI analyst, and an MCP server — all dependency-light Go,
-> no Burp/Kali license required.
+> [!IMPORTANT]
+> **This is a fork of [Hetty](https://github.com/dstotijn/hetty), created by
+> [David Stotijn](https://github.com/dstotijn).** The proxy, request log,
+> intercept, sender, scope and project features, the admin interface they live
+> in, and the Hetty name and logo are his work and the work of the upstream
+> contributors. This fork, maintained by
+> [@anthonyonazure](https://github.com/anthonyonazure), adds the tooling
+> described under [Added in this fork](#added-in-this-fork). It is released
+> under the same [MIT licence](LICENSE), unchanged. If the core is useful to
+> you, please [sponsor the original author](https://github.com/sponsors/dstotijn).
 
-**Hetty** is an HTTP toolkit for security research. It started as an open-source
-alternative to commercial software like Burp Suite Pro, and this fork extends it
-into a full offensive-security workbench for the infosec and bug-bounty
-community — proxy and manual tooling on one side, automated attack-surface
-discovery and scanning on the other, with everything correlated into a single
-project database.
+# Hetty (extended fork)
 
-<img src="https://hetty.xyz/img/hero.png" width="907" alt="Hetty proxy logs (screenshot)" />
+Hetty is an open source HTTP toolkit for security testing. It sits between your
+browser and the web application you are testing, so every request and response
+passes through it: you can read the traffic, pause and edit it, replay it, and
+keep each engagement in its own project. This fork keeps that proxy core and
+adds the tools you would otherwise open next: an active and passive
+vulnerability scanner, an Intruder style fuzzer, recon and attack surface
+sweeps, a headless mode that can fail a CI build, and an MCP server so an AI
+agent can drive the scanner. It all ships as one self-hosted Go binary with a
+web interface and a local database file, with no licence key and no cloud
+account.
+
+![Hetty proxy logs, showing requests captured from a local demo app and the selected request and response](docs/images/proxy-logs.png)
+<sub>Proxy logs (upstream Hetty feature): every request that passed through the proxy, searchable, with the full request and response. Captured from a local demo app.</sub>
+
+![Hetty scanner, listing a high severity reflected XSS finding and several passive findings](docs/images/scanner.png)
+<sub>Scanner (added in this fork): an active check found the reflected XSS planted in the demo app, and passive checks flagged headers and cookies seen in proxied traffic.</sub>
+
+## Who it is for
+
+- **Bug bounty hunters and penetration testers** who want one free, self-hosted
+  tool for the loop from discovery to finding to report, and who are happy to
+  build from source.
+- **Developers and security engineers** who want a scriptable proxy plus a
+  scanner they can run in CI against their own staging sites.
+- **People building AI assisted security workflows** who want an MCP server in
+  front of a scanner and recon engine.
+- **Learners.** The in-app **Guide** page explains each tool, how to read its
+  results, and how to chain tools together.
+
+It is not yet a fit for teams that need a released, supported product. See
+[Status](#status) and [Limits](#limits).
+
+## Status
+
+| | |
+| --- | --- |
+| **Upstream Hetty** | Last release [v0.7.0](https://github.com/dstotijn/hetty/releases/tag/v0.7.0) on 29 March 2022. A few maintenance commits followed in January 2025 (including the switch from BadgerDB to bbolt), and nothing since apart from a documentation typo fix. The repository is not archived, but it is not under active development. |
+| **This fork** | Built on upstream `main` as of 13 January 2025 ([52c83a1](https://github.com/dstotijn/hetty/commit/52c83a1)), with 45 commits on top made in June and July 2026. No tagged releases or prebuilt binaries yet. |
+| **Tests** | `go test ./...` passes (54 packages with tests). Every package the fork adds has unit tests. |
+| **Verified end to end** | On macOS 27 (Apple silicon), December 2026: build from source, first run, project creation, proxy logging, the scanner (active and passive), `hetty scan` with `--fail-on`, and `hetty mcp`. Other features are covered by unit tests but were not exercised end to end for this README. |
 
 ## Features
 
-Everything below is available from the web dashboard and via a JSON/REST API
-mounted alongside the GraphQL endpoint. Tools persist their state to the project
-database and survive restarts.
+### From upstream Hetty
 
-### Proxy & manual testing (the Burp-style core)
+These are David Stotijn's features, kept as they were (apart from the dependency
+upgrades listed further down).
 
-- **Machine-in-the-middle (MITM) HTTP proxy**, with logs and advanced search
-- **HTTP client / Sender (repeater)** for manually creating, editing and
-  replaying proxied requests
-- **Intercept** requests and responses for manual review (edit, send/receive,
-  cancel)
-- **Scope support** and **project-based database storage** to keep work organized
-- **Match & Replace** rules that rewrite proxied requests/responses
-- **Macros** and a **WebSocket Repeater** for composing and replaying traffic
-- **WebSocket interception** — the proxy parses and logs WS frames; history is
-  browsable in the dashboard
-- **Request annotations**, **rate limiting**, **upstream-proxy chaining**, and
-  **"Send to" tool routing** (Scanner / Intruder / Authz from any log row)
+- **Intercepting proxy** for HTTP and HTTPS (machine in the middle, with its own
+  root certificate), and a **request log** with a filter language for searching
+  by method, URL, headers, body and status.
+- **Intercept**: pause requests and responses, edit them, then forward or drop
+  them.
+- **Sender**: build, edit and replay requests, including requests copied from
+  the log.
+- **Scope** rules to keep the log focused on your targets.
+- **Projects**: each engagement gets its own traffic history and settings in the
+  database.
+- **Certificate tooling**: `hetty cert install` and `hetty cert uninstall` add or
+  remove Hetty's root certificate from the system (and optionally Firefox and
+  Java) trust stores, and `--chrome` launches Chrome already pointed at the
+  proxy.
 
-### Scanning & exploitation
+### Added in this fork
 
-- **Active & passive vulnerability scanner** with a built-in check library
-  (reflected XSS, error-based SQLi, time-based OS command injection, path
-  traversal/LFI, SSTI, CRLF/header injection, open redirect, and out-of-band
-  blind detection — plus passive checks for missing security headers, insecure
-  cookies, banner and verbose-error disclosure, and directory listings)
-- **Templated scanner** — a nuclei-compatible YAML engine (status / word / regex
-  matchers) so Hetty can consume the community template ecosystem
-- **Intruder** — automated payload attacks (sniper, battering ram, pitchfork,
-  cluster bomb) with payload processors and response grep match/extract
-- **Crawler/spider** (static) plus a **JS-rendering crawler** (headless Chrome)
-  for SPA endpoints, with one-click crawl-and-audit
-- **Out-of-band (OOB) collaborator** for blind detection, over HTTP and
-  (optionally) DNS
-- **Metasploit driver** (optional) — auto-exploitation via an external MSF RPC
-  endpoint, gated behind explicit flags and `nuke`/`--exploit` mode
+Everything here is reachable from the web interface and from a JSON REST API
+served next to the upstream GraphQL API. Tool state (site map, auth profiles,
+workspaces, schedules and so on) is saved to the project database every 15
+seconds and on shutdown.
 
-### Attack-surface management & recon (Sn1per / reNgine style)
+**Manual testing**
 
-- **Attack-surface sweeps** — a scan-mode orchestrator (`recon` / `web` / `full`
-  / `nuke`) that chains recon, port, TLS, WAF, web-scan, screenshot, vuln-match
-  and (optionally) Metasploit into one command, with persistent workspaces
-- **Native recon** — subdomain enumeration from Certificate Transparency logs
-  (crt.sh), live-host resolution, and WhatWeb-style technology fingerprinting
-- **Native port scanner** — TCP connect scan with banner grabbing and service ID
-  (no nmap dependency)
-- **Native TLS/SSL analyzer** — protocol-version probing and weak-cert/cipher
-  flags (no sslscan/testssl)
-- **WAF fingerprinting** (wafw00f-style) against a signature database
-- **Vulnerability matching** — maps product/version banners to known vulns
-  (offline searchsploit/vulners style) to prioritize and feed auto-exploitation
-- **OSINT** — Shodan host lookups (key-gated)
-- **Screenshots** — headless-Chrome PNG capture (gowitness/eyewitness style) to
-  build a gallery of discovered live hosts
-- **Unified asset graph** — domains, hosts, URLs, services and findings, each
-  with first-/last-seen timestamps, observing sources, attributes and parent
-  links, correlated into one queryable graph that grows over time
+- **Scanner** with 9 active checks (reflected XSS, error based SQL injection,
+  time based command injection, path traversal, open redirect, template
+  injection, CRLF injection, host header injection, and out of band blind
+  detection) and 11 passive checks (security headers, cookie flags, banners,
+  verbose errors, directory listings, leaked secrets, endpoints in JavaScript,
+  CORS, cleartext forms, cacheable authenticated responses, GraphQL
+  introspection). Passive checks run on all proxied traffic. Findings export as
+  HTML or Markdown.
+- **Intruder** style fuzzer (sniper, battering ram, pitchfork, cluster bomb) with
+  payload processors and response matching.
+- **Decoder**, **Comparer** and **Sequencer** (token randomness).
+- **Match and replace** rules, **login macros**, named **auth profiles**, and an
+  **authorization tester** that replays a request as other users to spot broken
+  access control.
+- **JWT editor**, **parameter miner**, **GraphQL introspection**, a timing based
+  **request smuggling probe**, **WebSocket history and repeater**, and **CSRF and
+  clickjacking proof of concept** generators.
+- **Collaborator** for out of band detection over HTTP, and over DNS if you
+  delegate a domain to it.
+- **Site map**, request **annotations**, **content discovery** with bundled
+  wordlists, and a **spider**. A JavaScript rendering crawler and screenshots
+  are available when Chrome is installed.
+- **Templated scanner** that reads a subset of the nuclei template format
+  (status, word and regex matchers). It ships with 5 templates and loads more
+  from `~/.hetty/templates`.
+- **JavaScript extensions** with request and response hooks, custom scan checks
+  and custom actions. See [`examples/extensions`](examples/extensions/).
 
-### Web-app recon & specialist tooling
+**Recon and attack surface**
 
-- **Content discovery** — recursive forced browsing with bundled wordlists and
-  soft-404 calibration
-- **Site map** — host→path tree aggregating proxy, spider and discovery traffic
-  with observed parameters and detected technology
-- **JavaScript recon** — passive mining of proxied JS for endpoints and leaked
-  secrets (LinkFinder / SecretFinder style), backed by a curated secrets DB
-- **Parameter discovery** — Param Miner-style hidden-parameter brute forcing
-  (query/body/header) with reflection and behavior-change detection
-- **GraphQL tooling** — introspection, schema browsing, generated query skeletons
-- **JWT editor** — re-sign edited claims, forge `alg:none`, HS/RS key confusion,
-  and weak-secret brute force
-- **Request smuggling probe** — timing-based CL.TE / TE.CL desync detection
-- **Authorization tester** (Autorize-style) — replays a request under other
-  identities to find IDOR / BOLA / broken access control
-- **Auth profiles & session handling** — named identities (headers, cookies,
-  bearer, CSRF-token macro) and **login macros** (session flows) applied by the
-  authorization tester, scanner and intruder so automated requests run
-  authenticated
-- **Decoder** (URL, Base64, hex, HTML, gzip/zlib, JWT, MD5/SHA hashing, smart
-  decode), **Comparer** (word/byte diff), **Sequencer** (token entropy analysis)
-- **PoC generators** — auto-submitting CSRF pages and clickjacking overlays
-  (Burp CSRF-PoC / Clickbandit style)
+- Subdomain discovery from Certificate Transparency logs (crt.sh), technology
+  fingerprinting, a TCP port scanner with banner grabbing, TLS analysis, WAF
+  detection, offline matching of service versions against known
+  vulnerabilities, and Shodan lookups (needs a Shodan API key).
+- **Attack surface sweeps** that chain those engines over a saved workspace, in
+  four modes: `recon`, `web`, `full` and `nuke`. Only `nuke` attempts
+  exploitation, and only through a Metasploit RPC server you run yourself and
+  only with an explicit opt-in.
+- **Asset graph and dashboard** that collect the hosts, services, URLs and
+  findings those sweeps, monitors and workflows discover.
+- **Monitoring** schedules that rerun a probe, compare the result with the last
+  run, and post changes to a Slack compatible webhook.
+- **Workflows** (5 built-in chains, plus your own) and **distributed scanning**
+  that spreads a target list across other Hetty instances.
+- **External tools** page that runs 69 well known command line tools (nmap,
+  nuclei, ffuf, sqlmap, subfinder and others) when they are installed, and
+  streams their output into the browser.
+- **Save destinations** for reports and snapshots: a local folder, a network
+  share, S3 compatible storage, Azure Blob Storage, Google Drive or Box.
 
-### Orchestration, scale & automation
+**Automation and AI**
 
-- **Workflows** — chain tools into named, repeatable engagement sequences
-  (recon → probe → scan), with prebuilt chains and user-defined ones aggregating
-  into a single report
-- **Continuous monitoring** — schedules re-run a probe on a timer, diff against
-  the previous snapshot, and alert on change (new subdomain, newly open port,
-  freshly vulnerable service) with auto-saved results
-- **Distributed scanning** — a controller fans a target list out across
-  registered Hetty worker instances and aggregates results (Axiom-style
-  horizontal scaling, no cloud SDK)
-- **External-tool framework** — runs the classic Kali/Sn1per arsenal (nuclei,
-  trivy, ffuf, etc.) when present on `PATH`, building argv safely with no shell,
-  capturing live output in the GUI — the hybrid escape hatch over the native
-  fast path
-- **Save / Storage backends (vault)** — write reports, exports and monitoring
-  snapshots to a local folder, network share (UNC), S3-compatible storage, Azure
-  Blob, Google Drive or Box, all implemented with the standard library only
-- **AI analyst** (optional) — an LLM assistant that triages scanner findings
-  (false-positive scoring), suggests payloads, and drafts proof-of-concept
-  reports; enable with `--ai-key` or `ANTHROPIC_API_KEY`
-- **MCP server** — `hetty mcp` exposes Hetty's engines as Model Context Protocol
-  tools over stdio, so an AI agent (Claude Desktop, Claude Code) can drive scans,
-  recon, param mining, GraphQL introspection, smuggling probes and more
-- **Extension ecosystem** — JavaScript extensions with request/response hooks,
-  custom active/passive scan checks, and registered custom actions
-- **Findings export** — scanner issues as a standalone HTML or Markdown report
-- **Headless / CI scanning** — `hetty scan` runs a crawl-and-audit from the CLI
-  and fails the build on findings at or above a chosen severity
-- **JSON/REST API** exposing every tool for automation
+- **`hetty scan`**: a headless scan for CI that writes a Markdown, HTML or JSON
+  report and exits with code 2 when a finding meets the severity you set.
+- **`hetty sweep`**: a headless attack surface sweep.
+- **`hetty mcp`**: a [Model Context Protocol](https://modelcontextprotocol.io)
+  server over stdio with 9 tools (`scan_url`, `discover_content`,
+  `mine_parameters`, `graphql_introspect`, `smuggle_probe`, `recon_subdomains`,
+  `fingerprint`, `run_templates`, `decode`), so Claude Code, Claude Desktop or
+  any MCP client can drive Hetty.
+- **AI analyst** (optional, needs an Anthropic API key): rates how likely a
+  scanner finding is a false positive, suggests payloads, and drafts a proof of
+  concept report.
 
-## Security tooling
+## What this fork changes, and why
 
-Every tool is reachable from the web dashboard and over the JSON/REST API mounted
-alongside the GraphQL endpoint:
+The fork happened in two passes. The commit messages carry the full reasoning;
+run `git log 52c83a1..main` to read them.
 
-| Tool | Endpoint(s) |
-| --- | --- |
-| Scanner | `POST /api/scanner/scan`, `GET/DELETE /api/scanner/issues`, `GET /api/scanner/checks` |
-| Templated scanner | `GET /api/template`, `POST /api/template/run` |
-| Crawl & audit | `POST /api/spider/crawl`, `POST /api/scanner/crawl-scan` |
-| JS-rendering crawler | `POST /api/browser/crawl` |
-| Intruder | `POST /api/intruder/positions`, `POST /api/intruder/run` |
-| Decoder | `GET /api/decoder/codecs`, `POST /api/decoder`, `POST /api/decoder/smart` |
-| Comparer | `POST /api/comparer` |
-| Sequencer | `POST /api/sequencer` |
-| Match & Replace | `GET/PUT /api/rules` |
-| Macros | `GET/PUT/DELETE /api/macros`, `POST /api/macros/run` |
-| WS Repeater | `POST /api/wsrepeater` |
-| PoC generators | `POST /api/poc/csrf`, `POST /api/poc/clickjacking` |
-| Findings export | `GET /api/scanner/report?format=html\|md` |
-| Parameter discovery | `POST /api/paramminer` |
-| GraphQL | `POST /api/gql/introspect` |
-| Request smuggling | `POST /api/smuggle` |
-| WebSocket history | `GET /api/websocket/connections`, `GET /api/websocket/messages`, `DELETE /api/websocket` |
-| AI analyst | `GET /api/ai/status`, `POST /api/ai/triage`, `POST /api/ai/payloads`, `POST /api/ai/report` |
-| Authorization tester | `POST /api/authz/analyze` |
-| Auth profiles & sessions | `GET/PUT /api/session/profiles`, `DELETE /api/session/profiles?name=…` |
-| Content discovery | `POST /api/discovery` |
-| Wordlists | `GET /api/wordlists` |
-| Site map | `GET/DELETE /api/sitemap`, `POST /api/sitemap/ingest` |
-| JWT editor | `POST /api/jwt/parse`, `/api/jwt/sign`, `/api/jwt/alg-none`, `/api/jwt/brute` |
-| Annotations | `GET/PUT /api/annotations`, `DELETE /api/annotations?id=…` |
-| Extensions | `GET /api/extensions`, `POST /api/extensions/reload`, `GET /api/extensions/actions`, `POST /api/extensions/actions/run` |
-| Collaborator | `POST /api/collab/token`, `GET /api/collab/interactions?token=…` |
-| **Attack surface (ASM)** | `POST /api/asm/run`, `GET /api/asm/workspace`, `GET/PUT/DELETE /api/asm/workspaces` |
-| **Recon** | `POST /api/recon/subdomains`, `POST /api/recon/fingerprint` |
-| **Port scan** | `POST /api/portscan` |
-| **TLS scan** | `POST /api/tlsscan` |
-| **WAF detect** | `POST /api/wafdetect` |
-| **OSINT** | `POST /api/osint/shodan` |
-| **Screenshots** | `POST /api/screenshot` |
-| **Asset graph** | `GET /api/assets`, `GET /api/assets/interesting`, `GET /api/assets/related`, `GET /api/assets/stats` |
-| **Workflows** | `GET/PUT/DELETE /api/workflows`, `POST /api/workflows/run` |
-| **Monitoring** | `GET/PUT/DELETE /api/monitor/schedules`, `POST /api/monitor/run`, `GET /api/monitor/diffs` |
-| **Distributed** | `GET/PUT/DELETE /api/cluster/workers`, `POST /api/cluster/run` |
-| **External tools** | `GET /api/exttools`, `POST /api/exttools/run`, `GET /api/exttools/job`, `POST /api/exttools/stop` |
-| **Save / Storage (vault)** | `GET/PUT/DELETE /api/vault/destinations`, `POST /api/vault/save` |
-| **Metasploit** | `GET /api/msf/status` |
+**June 2026: from proxy to workbench.** Upstream Hetty is a clean, focused proxy,
+but it stops at manual testing: there is no scanner, fuzzer or recon. The June
+commits add the tools listed above so one self-hosted binary covers
+discovery, testing and reporting without a commercial licence. They also add
+an in-app Guide, a command palette (Ctrl or Cmd + K), and sidebar modes that
+show only the tools you need.
 
-The scanner persists issues per project, de-duplicating by fingerprint. Passive
-checks also run automatically on all proxied traffic (including JavaScript recon
-that mines proxied JS for endpoints and secrets). The collaborator records
-out-of-band callbacks at `/oob/<token>` and is used by the scanner's blind
-detection check; pass `--dns-addr :53 --dns-domain oob.example.com` to also
-record DNS pingbacks for a delegated domain.
+**July 2026: maintenance and security.** The admin interface had not had a
+dependency refresh since 2022, and an osv-scanner run found 45 vulnerable npm
+packages plus a denial of service advisory in a Go dependency. The next 11
+commits:
 
-The authorization tester replays a request under stored auth profiles (and an
-unauthenticated variant) and classifies each as **bypassed** / **enforced** /
-**ambiguous** by comparing responses to the privileged baseline. Profiles are
-managed under Auth Profiles and may carry a CSRF-token macro. Proxy-log rows
-have **Send to Scanner / Intruder / Authz** actions, and the site map organizes
-everything Hetty has seen into a per-host path tree.
+- repaired CI, which had stopped running because GitHub retired the old action
+  versions, and moved it to Go 1.25 and Node 22;
+- fixed a flaky test caused by parallel tests sharing one random number source;
+- refreshed the admin lockfile and pinned patched versions of vulnerable
+  transitive packages, and bumped `golang.org/x/sys` and `golang.org/x/text`;
+- upgraded GraphQL Code Generator to v5;
+- added tests for the GraphQL API first, then migrated gqlgen from v0.14 to
+  v0.17 to clear the gqlparser advisory
+  ([GHSA-2hmf-46v7-v6fx](https://github.com/advisories/GHSA-2hmf-46v7-v6fx));
+- replaced the unmaintained `react-split-pane` with `allotment`, and fixed a
+  Makefile bug that could embed a stale copy of the interface in the binary;
+- upgraded the interface to React 18 and Next.js 15;
+- added a weekly CI run and a Dependabot configuration.
 
-### Attack-surface sweeps
+After those changes osv-scanner reported no known vulnerabilities (31 July 2026).
+Dependencies age quickly, though: see [Limits](#limits) for where things stand
+now.
 
-The ASM engine chains the native recon, port, TLS, WAF, web-scan, screenshot and
-vuln-match engines into one-command sweeps over a persistent workspace. Run it
-headless from the CLI:
+## How it compares
 
-```console
-$ hetty sweep --targets example.com,api.example.com --mode full
-```
+| Tool | Licence and cost | Built-in vulnerability scanner | Strongest at |
+| --- | --- | --- | --- |
+| **Hetty, this fork** | MIT, free | Yes | One self-hosted binary covering proxy, scanner, recon and AI agent access |
+| Hetty, upstream | MIT, free | No | A small, clean intercepting proxy |
+| [Burp Suite Community](https://portswigger.net/burp/communitydownload) | Proprietary, free | No (Burp Suite Professional, which is paid, has one); Intruder is rate limited | The industry standard manual workflow and the largest extension ecosystem |
+| [Caido](https://caido.io) | Proprietary, free plan with limits, paid plans | Through its official Scanner plugin | A fast, modern proxy with workflows and a plugin SDK |
+| [ZAP](https://www.zaproxy.org) | Apache 2.0, free | Yes, mature | Free automated scanning with many years of field use and CI integrations |
+| [mitmproxy](https://mitmproxy.org) | MIT, free | No | Scriptable traffic inspection and modification in Python |
 
-Modes escalate in depth: `recon` (discovery only) → `web` (recon + web scan) →
-`full` (everything passive/active and safe) → `nuke` (adds Metasploit
-auto-exploitation; requires `--exploit` and `--msf-url`). `--full-ports` widens
-the port scan from the top 100 to ports 1–1024.
+The honest trade-off: this fork bundles more into one free tool than any of the
+others, but Burp, Caido, ZAP and mitmproxy all have far more real-world use,
+larger communities and regular releases. If you need a mature free scanner
+today, ZAP is the safer choice. If you want the proxy, scanner, recon and MCP
+access in one place and can live with young code, try this.
 
-### Continuous monitoring
+## Install
 
-Monitoring turns the point-in-time tools into a watch: a schedule re-runs a probe
-against a target on a timer, diffs the result against the previous snapshot, and
-surfaces "what's new since last time" — a new subdomain, a newly open port, a
-freshly vulnerable service. Results auto-save to the project (and to any
-configured vault destination). Manage schedules under **Monitoring** or via
-`/api/monitor/schedules`; a background scheduler runs them while the server is up.
+There are no prebuilt binaries for this fork yet, and the `brew`, `snap` and
+`scoop` packages install **upstream** Hetty, which does not include the fork's
+tools. Build from source:
 
-### Distributed scanning
-
-For large target lists, register additional Hetty instances as workers (each just
-a Hetty exposing its REST API, optionally protected with `--auth-token`). The
-controller fans the targets out across the pool, runs a scan kind on each, and
-aggregates the results — Axiom-style horizontal scaling with no cloud-provider
-SDK. Provision workers however you like; the controller only needs their URLs.
-Configure under **Distributed** or via `/api/cluster/workers` and `/api/cluster/run`.
-
-### External tools (hybrid arsenal)
-
-When the classic command-line tools (nuclei, trivy, ffuf, and friends) are
-installed on `PATH`, the **External Tools** page runs them for you: Hetty detects
-availability, builds argv safely (no shell, so no metacharacter injection),
-executes in the background, and streams live output into the GUI. Native engines
-are the fast path; these wrappers add depth when the real tools are present.
-
-### Save destinations (vault)
-
-Reports, exports and monitoring snapshots can be written to a pluggable set of
-destinations: a local folder, a network share (UNC path), S3-compatible object
-storage, Azure Blob Storage, Google Drive or Box. Every backend is implemented
-with the standard library only (raw HTTP + crypto), so Hetty stays a single
-dependency-light binary. Configure under **Save / Storage** or via
-`/api/vault/destinations`.
-
-### MCP server
-
-`hetty mcp` runs a Model Context Protocol server over stdio, exposing Hetty's
-engines as tools an AI agent can call by natural language: `scan_url`,
-`discover_content`, `mine_parameters`, `graphql_introspect`, `smuggle_probe`,
-`recon_subdomains`, `fingerprint`, `run_templates`, and `decode`. Point Claude
-Desktop, Claude Code, or any MCP client at it to drive Hetty conversationally.
-
-### Headless / CI scanning
-
-Run a scan from the command line without the proxy or web UI — useful in CI to
-gate a build on newly introduced vulnerabilities:
-
-```console
-$ hetty scan --target https://staging.example.com/ --crawl --fail-on high --format md --output report.md
-```
-
-It crawls the target (with `--crawl`), actively scans every discovered page,
-writes a report (`md`, `html` or `json`), and **exits with code 2** if any
-finding is at or above the `--fail-on` severity — so a CI job fails when a
-high/critical issue appears. `--rate` throttles requests to stay polite.
-
-### Sidebar modes
-
-The dashboard packs a lot of tools, so the sidebar supports **modes** that show
-only a relevant subset. Built-in modes: **Everything**, **Recon**, **Web app**,
-**Network**, **Platform**, and **Minimal** — and you can define your own custom
-modes (persisted in the browser). Projects, Settings and the in-app Guide are
-always visible.
-
-### Releases
-
-Cross-platform binaries are built with [GoReleaser](https://goreleaser.com)
-(`.goreleaser.yaml`). The release hooks build and embed the admin frontend, then
-compile static binaries for Linux, macOS and Windows (amd64/arm64):
-
-```console
-$ goreleaser build --snapshot --clean   # local test build
-$ goreleaser release --clean            # tagged release
-```
-
-### Extensions
-
-JavaScript extensions are loaded from `~/.hetty/extensions`. They interact with
-Hetty through the `hetty` host API to hook proxied traffic, send requests,
-register custom scan checks, and expose custom actions. See
-[`examples/extensions`](examples/extensions/) for working samples and the full
-API reference.
-
-## Getting started
-
-Because this is a fork, the upstream package managers (`brew`, `snap`, `scoop`)
-install **vanilla** Hetty without the tooling above. To get this build, compile
-from source.
-
-### Build from source
-
-Requirements: Go 1.25+ and Node/Yarn (to build the embedded admin frontend).
+**Requirements:** Go 1.25 or newer, Node.js 22 or newer, Yarn 1 (classic), and
+`make`. Verified on macOS 27 (Apple silicon) with Go 1.27.5, Node.js 26.13 and
+Yarn 1.22.22; CI builds on Linux with Go 1.25 and Node.js 22.
 
 ```sh
 git clone https://github.com/anthonyonazure/hetty.git
 cd hetty
-make build          # builds the admin UI, embeds it, then `go build ./cmd/hetty`
-./hetty             # run it
+make build      # builds the web interface, embeds it, compiles ./hetty
+./hetty --version
 ```
 
-The default branch carries the full fork (everything documented above), so a
-plain clone or a GitHub fork gets all of it. The `pentest-tooling` branch is the
-development branch and mirrors the same work.
+A clean build takes about a minute plus download time and produces a single
+binary of roughly 40 MB. `make clean` resets the build output. Local builds
+report version `0.0.0`.
 
-`make build` runs `yarn install && yarn run export` in `admin/`, moves the static
-export into `cmd/hetty/admin`, and compiles a single self-contained binary
-(`CGO_ENABLED=0`). Use `make clean` to reset build artifacts.
+`go install` does not work for this fork (the module path is still
+`github.com/dstotijn/hetty`, and the web interface has to be built before the
+Go code compiles), and the `Dockerfile` still pins upstream's Go 1.17 and
+Node.js 16, so it cannot build this fork yet.
 
-### Usage
+## Quick start
 
-Once built, start Hetty via:
+1. **Start Hetty on your own machine only.**
+
+   ```sh
+   ./hetty --addr 127.0.0.1:8080
+   ```
+
+   The default address is `:8080`, which listens on every network interface.
+   Binding to `127.0.0.1` keeps it private to your machine. The first run
+   creates `~/.hetty/` with a database, an extensions folder, and a new root
+   certificate and key. It also prints a few "Failed to restore tool state"
+   warnings; on a fresh install they are harmless.
+
+2. **Open the interface** at <http://localhost:8080> and create a project under
+   **Manage projects**. Hetty only records traffic while a project is open.
+
+3. **Send traffic through the proxy.** Point your browser or system HTTP proxy
+   at `127.0.0.1:8080`, or try it from a terminal:
+
+   ```sh
+   curl -x http://127.0.0.1:8080 http://example.com/
+   ```
+
+   The request appears under **Proxy, Logs**.
+
+4. **Trust the root certificate** to intercept HTTPS. Either add
+   `~/.hetty/hetty_cert.pem` to your browser or system trust store yourself, or
+   run `hetty cert install`. Anyone holding that certificate's private key can
+   impersonate any website to your machine, so remove it with
+   `hetty cert uninstall` when you stop using Hetty.
+
+5. **Scan something you are allowed to test.** Open **Scanner, Scan URL**, or
+   use **Send to Scanner** on a request in the log. Passive findings appear on
+   their own as you browse.
+
+## Command line
+
+`hetty --help` still prints upstream's shorter help text and does not yet list
+the fork's options. The full set:
+
+| Flag | What it does |
+| --- | --- |
+| `--addr` | Address to listen on (default `:8080`, all interfaces) |
+| `--auth-token` | Require this token for the web interface and API (HTTP Basic password, `Authorization: Bearer`, or `X-Hetty-Token`) |
+| `--cert`, `--key`, `--db` | Root certificate, key and database paths (default under `~/.hetty/`) |
+| `--chrome` | Launch Chrome configured to use the proxy |
+| `--rate` | Requests per second cap for the scanner, Intruder and spider (0 means no cap) |
+| `--upstream-proxy` | Send outbound traffic through an `http://`, `https://` or `socks5://` proxy |
+| `--dns-addr`, `--dns-domain` | Run the DNS collaborator for a domain delegated to Hetty |
+| `--ai-key`, `--ai-model` | Enable the AI analyst (falls back to `ANTHROPIC_API_KEY`) |
+| `--shodan-key` | Enable Shodan lookups (falls back to `SHODAN_API_KEY`) |
+| `--msf-url`, `--msf-user`, `--msf-pass`, `--msf-insecure` | Connect to a Metasploit RPC server for `nuke` sweeps |
+| `--verbose`, `--json` | Verbose logs, or logs as JSON |
+| `--version` | Print the version |
+
+Subcommands (each has its own `--help`):
 
 ```sh
-hetty
+# Fail a CI job when a high or critical finding appears
+hetty scan --target https://staging.example.com/ --crawl --fail-on high --format md --output report.md
+
+# Headless attack surface sweep (modes: recon, web, full, nuke)
+hetty sweep --targets example.com,api.example.com --mode web
+
+# MCP server over stdio, for AI agents
+hetty mcp
+
+# Add or remove the root certificate from trust stores
+hetty cert install
+hetty cert uninstall
 ```
 
-Then open the admin interface (default `http://localhost:8080`), and configure
-your browser/system to use Hetty as its HTTP proxy. The first run creates a root
-CA certificate at `~/.hetty/hetty_cert.pem` — trust it so HTTPS interception
-works.
+To use the MCP server from Claude Code, for example:
 
-To list all available options, run `hetty --help`:
-
-```
-Usage:
-    hetty [flags] [subcommand] [flags]
-
-Runs an HTTP server with (MITM) proxy, GraphQL service, and a web based admin interface.
-
-Options:
-    --cert            Path to root CA certificate. Creates file if it doesn't exist. (Default: "~/.hetty/hetty_cert.pem")
-    --key             Path to root CA private key. Creates file if it doesn't exist. (Default: "~/.hetty/hetty_key.pem")
-    --db              Database file path. Creates file if it doesn't exist. (Default: "~/.hetty/hetty.db")
-    --addr            TCP address to listen on, in the form "host:port". (Default: ":8080")
-    --chrome          Launch Chrome with proxy settings applied and certificate errors ignored. (Default: false)
-    --rate            Global request-rate cap (req/sec) for scanner, intruder and spider. 0 = unthrottled.
-    --upstream-proxy  Route outbound traffic through an upstream http://, https:// or socks5:// proxy.
-    --auth-token      Require this token (Basic password, Bearer, or X-Hetty-Token) for the UI + API. Recommended off-localhost.
-    --dns-addr        UDP address for the OOB DNS collaborator listener (e.g. ":53"). Disabled when empty.
-    --dns-domain      Base domain delegated to the DNS collaborator (e.g. "oob.example.com").
-    --ai-key          Anthropic API key enabling the AI analyst. Falls back to ANTHROPIC_API_KEY.
-    --ai-model        Model for the AI analyst (default: claude-opus-4-8).
-    --shodan-key      Shodan API key for OSINT host lookups. Falls back to SHODAN_API_KEY.
-    --msf-url         Metasploit RPC endpoint for auto-exploitation (e.g. https://127.0.0.1:55553/api/). Disabled when empty.
-    --msf-user        Metasploit RPC username. (Default: "msf")
-    --msf-pass        Metasploit RPC password.
-    --msf-insecure    Skip TLS verification for the Metasploit RPC endpoint. (Default: true)
-    --verbose         Enable verbose logging.
-    --json            Encode logs as JSON, instead of pretty/human readable output.
-    --version, -v     Output version.
-    --help, -h        Output this usage text.
-
-Subcommands:
-    - cert    Certificate management
-    - scan    Run a headless scan against a target and emit a report (CI-friendly)
-    - sweep   Run a headless attack-surface sweep (recon/web/full/nuke) and print a report
-    - mcp     Run an MCP (Model Context Protocol) server exposing Hetty's tools over stdio
-
-Run `hetty <subcommand> --help` for subcommand specific usage instructions.
-
-Visit https://hetty.xyz to learn more about the upstream project.
+```sh
+claude mcp add hetty -- /path/to/hetty mcp
 ```
 
-> ⚠️ **Authorization.** This fork ships active scanning, exploitation and OOB
-> collaborator features. Only point them at systems you own or are explicitly
-> authorized to test. When binding to a non-localhost address, set `--auth-token`.
+<details>
+<summary><b>REST API endpoints</b></summary>
 
-## Documentation
+All endpoints sit next to the GraphQL API on the same address and are covered
+by `--auth-token` when it is set. Most scanner and testing endpoints work on the
+currently open project.
 
-📖 The upstream proxy/UI docs at [hetty.xyz/docs](https://hetty.xyz/docs) cover
-the core. Fork-specific tooling is documented in-app under the **Guide** tab.
+| Tool | Endpoints |
+| --- | --- |
+| Scanner | `POST /api/scanner/scan`, `POST /api/scanner/crawl-scan`, `GET/DELETE /api/scanner/issues`, `GET /api/scanner/checks`, `GET /api/scanner/report?format=html\|md` |
+| Templated scanner | `GET /api/template`, `POST /api/template/run` |
+| Spider and JS crawler | `POST /api/spider/crawl`, `POST /api/browser/crawl` |
+| Intruder | `POST /api/intruder/positions`, `POST /api/intruder/run` |
+| Decoder, Comparer, Sequencer | `GET /api/decoder/codecs`, `POST /api/decoder`, `POST /api/decoder/smart`, `POST /api/comparer`, `POST /api/sequencer` |
+| Match and replace | `GET/PUT /api/rules` |
+| Macros and auth profiles | `GET/PUT/DELETE /api/macros`, `POST /api/macros/run`, `GET/PUT/DELETE /api/session/profiles` |
+| Authorization tester | `POST /api/authz/analyze` |
+| Discovery and wordlists | `POST /api/discovery`, `GET /api/wordlists`, `GET /api/wordlists/{name}` |
+| Site map and annotations | `GET/DELETE /api/sitemap`, `POST /api/sitemap/ingest`, `GET/PUT/DELETE /api/annotations` |
+| JWT | `POST /api/jwt/parse`, `/api/jwt/sign`, `/api/jwt/alg-none`, `/api/jwt/brute` |
+| Parameter miner, GraphQL, smuggling | `POST /api/paramminer`, `POST /api/gql/introspect`, `POST /api/smuggle` |
+| WebSocket | `GET /api/websocket/connections`, `GET /api/websocket/messages`, `DELETE /api/websocket`, `POST /api/wsrepeater` |
+| Proof of concept generators | `POST /api/poc/csrf`, `POST /api/poc/clickjacking` |
+| Collaborator | `POST /api/collab/token`, `GET /api/collab/interactions?token=...` (callbacks arrive at `/oob/<token>`) |
+| Extensions | `GET /api/extensions`, `POST /api/extensions/reload`, `GET /api/extensions/actions`, `POST /api/extensions/actions/run` |
+| AI analyst | `GET /api/ai/status`, `POST /api/ai/triage`, `POST /api/ai/payloads`, `POST /api/ai/report` |
+| Recon | `POST /api/recon/subdomains`, `POST /api/recon/fingerprint`, `POST /api/portscan`, `POST /api/tlsscan`, `POST /api/wafdetect`, `POST /api/screenshot`, `POST /api/osint/shodan` |
+| Attack surface | `POST /api/asm/run`, `GET /api/asm/workspace`, `GET/PUT/DELETE /api/asm/workspaces`, `GET /api/msf/status` |
+| Asset graph | `GET /api/assets`, `GET /api/assets/interesting`, `GET /api/assets/related`, `GET /api/assets/stats` |
+| Workflows and monitoring | `GET/PUT/DELETE /api/workflows`, `POST /api/workflows/run`, `GET/PUT/DELETE /api/monitor/schedules`, `POST /api/monitor/run`, `GET /api/monitor/diffs` |
+| Distributed | `GET/PUT/DELETE /api/cluster/workers`, `POST /api/cluster/run` |
+| External tools | `GET /api/exttools`, `POST /api/exttools/run`, `GET /api/exttools/job`, `POST /api/exttools/stop` |
+| Save destinations | `GET/PUT/DELETE /api/vault/destinations`, `POST /api/vault/save` |
+| Settings | `/api/settings` |
 
-## Acknowledgements
+</details>
 
-- **Hetty** is created by [David Stotijn (dstotijn)](https://github.com/dstotijn)
-  and the Hetty contributors — this is a fork that builds on their excellent
-  foundation. If you find the core useful, [sponsor the upstream
-  author](https://github.com/sponsors/dstotijn).
-- Thanks to the [Hacker101 community on Discord](https://www.hacker101.com/discord)
-  for the encouragement and early feedback.
-- The font used in the logo and admin interface is [JetBrains
-  Mono](https://www.jetbrains.com/lp/mono/).
+## Limits
 
-## License
+Read these before you rely on the fork.
 
-[MIT](LICENSE)
+- **Security defaults need care.** Hetty listens on every network interface by
+  default, and the web interface and API have no login unless you pass
+  `--auth-token`. The fork's API can start scans and run the external tools with
+  extra arguments, and it does not yet check which website a request came from,
+  so a malicious page open in your browser could reach it. Until that is fixed,
+  run with `--addr 127.0.0.1:8080`, set `--auth-token`, and stop Hetty when you
+  are not using it.
+- **Young code, one maintainer.** The fork's additions were written in a few
+  weeks in 2026. They have unit tests but little real-world use, unlike the
+  upstream proxy core.
+- **No releases.** No tagged versions, binaries or packages yet, and the
+  GoReleaser and Docker files are not in working order for this fork.
+- **Dependencies are behind again.** An osv-scanner run on 15 December 2026
+  lists 50 advisories across 19 packages. All but one are npm packages used to
+  build the web interface (Next.js among them); the interface ships as static
+  files, so most of those never run inside Hetty. The one Go finding is
+  `github.com/gobwas/ws`, used to talk to a local Chrome. The Dependabot
+  configuration has not opened any pull requests on this fork, so these are
+  not being picked up automatically.
+- **The template engine is a subset of nuclei.** It understands status, word and
+  regex matchers with and/or conditions, so many community nuclei templates
+  will not load or will behave differently. For the full nuclei engine, use the
+  External tools page with nuclei installed.
+- **The crawler follows links but does not submit forms.** Inputs that only
+  appear behind a form are tested when you proxy or scan a request that uses
+  them.
+- **The Dashboard and asset graph do not see proxy or scanner results.** They
+  are filled by recon tools, sweeps, monitors and workflows, so after a manual
+  testing session the dashboard stays empty.
+- **Some features need things Hetty does not ship:** Chrome (JavaScript crawler,
+  screenshots, `--chrome`), the external command line tools, a Metasploit RPC
+  server, a Shodan key, or an Anthropic API key.
+- **Known interface bug:** since the Next.js 15 upgrade, the expanded sidebar
+  shows its labels as underlined browser links. The pages themselves work.
+- **Upstream documentation covers the core only.** [hetty.xyz/docs](https://hetty.xyz/docs)
+  documents the proxy, intercept, sender, scope and projects. The fork's tools
+  are documented in the in-app Guide and in this README.
 
-© 2019–2025 Hetty Software, and fork contributors.
+## Responsible use
+
+Hetty includes active scanning, fuzzing, brute forcing, out of band callbacks
+and optional exploitation through Metasploit. Use them only against systems you
+own or have written permission to test, and follow the rules of any bug bounty
+program you take part in.
+
+## Credits
+
+- **Hetty** was created by [David Stotijn](https://github.com/dstotijn) and is
+  developed at [dstotijn/hetty](https://github.com/dstotijn/hetty) with its
+  contributors. This fork would not exist without that foundation.
+  [Sponsor the original author](https://github.com/sponsors/dstotijn).
+- Upstream thanks the [Hacker101 community on Discord](https://www.hacker101.com/discord)
+  for encouragement and early feedback.
+- The font used in the logo and admin interface is
+  [JetBrains Mono](https://www.jetbrains.com/lp/mono/).
+- The fork's checks, wordlists, secret patterns and tool catalog draw on ideas
+  from Burp Suite, nuclei, ffuf, SecLists, PayloadsAllTheThings,
+  secrets-patterns-db, trufflehog, Sn1per, reNgine and Osmedeus.
+
+## Licence
+
+[MIT](LICENSE). Copyright (c) 2021 David Stotijn. The fork's changes are
+released under the same licence.
