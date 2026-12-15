@@ -2,8 +2,10 @@ package sitemap
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 // withLimits runs a test with small site map limits.
@@ -196,5 +198,95 @@ func TestRestoreAppliesLimits(t *testing.T) {
 	})
 	if !tree.Truncated {
 		t.Error("the restored tree was not marked truncated")
+	}
+}
+
+// Whatever characters traffic carries (quotes, backslashes, control
+// characters, invalid UTF-8, HTML), a full map saves within what Restore reads
+// back, and is read back.
+func TestSavedMapStaysWithinWhatRestoreReads(t *testing.T) {
+	for name, chars := range map[string]string{
+		"control characters": "\x01\x02\x1f\x7f",
+		"invalid UTF-8":      "\xff\xfe\xc3",
+		"HTML":               "<>&",
+		"quotes":             `"\`,
+	} {
+		withLimits(t, 1000, 100000, 32, 128, 256, 50, 256<<10)
+		s := New()
+		seg := strings.Repeat(chars, 100)
+		for i := 0; !s.truncated && i < 100000; i++ {
+			s.Add(Entry{
+				URL:    fmt.Sprintf("https://h%d.example/%s/%d", i%50, url.PathEscape(seg), i),
+				Method: seg, Status: i, Params: []string{seg + fmt.Sprint(i)}, Server: seg, Source: seg,
+			})
+		}
+		snap, err := s.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Escaping at most doubles the counted size.
+		if limit := 2*s.bytes + 1<<10; len(snap) > limit {
+			t.Errorf("%s: saved as %d bytes for %d counted, want at most %d", name, len(snap), s.bytes, limit)
+		}
+		if err := New().Restore(snap); err != nil {
+			t.Errorf("%s: a full map could not be read back: %v", name, err)
+		}
+	}
+}
+
+// The count covers the JSON around each node, not just the text: plain text
+// saves within the count.
+func TestSavedSizeCountsTheStructure(t *testing.T) {
+	withLimits(t, 1000, 100000, 32, 128, 256, 50, 64<<10)
+	s := New()
+	for i := 0; i < 20000; i++ {
+		s.Add(Entry{URL: fmt.Sprintf("https://ex.com/%d", i)})
+	}
+	snap, _ := s.Snapshot()
+	if limit := s.bytes + 1<<10; len(snap) > limit {
+		t.Fatalf("tiny paths saved as %d bytes for %d counted, want at most %d", len(snap), s.bytes, limit)
+	}
+}
+
+func TestRestoreRefusesOversizedSavedMaps(t *testing.T) {
+	withLimits(t, 1000, 100000, 32, 128, 256, 50, 16<<10)
+	s := New()
+	s.Add(Entry{URL: "https://kept.example/"})
+	big := []byte(`{"hosts":[{"name":"` + strings.Repeat("a", maxSnapshot()) + `"}]}`)
+	if err := s.Restore(big); err == nil {
+		t.Fatal("an oversized saved map was read")
+	}
+}
+
+// What the map keeps is a copy: a clipped segment or value does not hold the
+// rest of a long URL in memory.
+func TestStoredTextDoesNotPinTheURL(t *testing.T) {
+	withLimits(t, 1000, 100000, 32, 16, 16, 50, 1<<20)
+	long := "https://ex.com/" + strings.Repeat("s", 1<<20) + "?" + strings.Repeat("p", 1<<20) + "=1"
+	s := New()
+	s.Add(Entry{URL: long})
+	start := uintptr(unsafe.Pointer(unsafe.StringData(long)))
+	end := start + uintptr(len(long))
+	inLong := func(v string) bool {
+		if v == "" {
+			return false
+		}
+		p := uintptr(unsafe.Pointer(unsafe.StringData(v)))
+		return p >= start && p < end
+	}
+	for host, ha := range s.hosts {
+		if inLong(host) {
+			t.Error("the host name points into the URL")
+		}
+		for name, child := range ha.root.children {
+			if inLong(name) || inLong(child.name) || inLong(child.path) || inLong(child.url) {
+				t.Errorf("node %q points into the URL", name)
+			}
+			for p := range child.params.strs {
+				if inLong(p) {
+					t.Errorf("parameter %q points into the URL", p)
+				}
+			}
+		}
 	}
 }

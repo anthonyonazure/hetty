@@ -7,7 +7,9 @@
 package sitemap
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
@@ -28,8 +30,20 @@ var (
 	maxSegment  = 128      // bytes kept of one path segment
 	maxString   = 256      // bytes kept of a host, parameter, method, server... value
 	maxSetItems = 50       // values kept per list (parameters, methods, statuses...)
-	maxBytes    = 32 << 20 // total text stored
+	maxBytes    = 32 << 20 // approximate saved size: text plus the JSON around it
 )
+
+// Approximate saved size of the JSON around each node, host and value.
+const (
+	nodeOverhead  = 160
+	valueOverhead = 4
+	numberSize    = 12
+)
+
+// maxSnapshot bounds a saved map Restore will read. Saved text is at most
+// doubled by JSON escaping (quotes and backslashes; control characters and
+// invalid UTF-8 are replaced before storing), so Hetty never writes more.
+func maxSnapshot() int { return 2*maxBytes + 64<<10 }
 
 // Entry is a single observation to fold into the map.
 type Entry struct {
@@ -160,7 +174,7 @@ func (s *Store) reserve(n int) bool {
 
 // newChild adds a path node under parent, within the node and text limits.
 func (s *Store) newChild(parent *node, name, path string) *node {
-	if s.nodes >= maxNodes || !s.reserve(len(name)+len(path)) {
+	if s.nodes >= maxNodes || !s.reserve(len(name)+len(path)+nodeOverhead) {
 		s.truncated = true
 		return nil
 	}
@@ -172,7 +186,8 @@ func (s *Store) newChild(parent *node, name, path string) *node {
 
 // newHost adds a host, within the host, node and text limits.
 func (s *Store) newHost(host string) *hostAgg {
-	if len(s.hosts) >= maxHosts || s.nodes >= maxNodes || !s.reserve(len(host)) {
+	// The host is saved twice (its node and its technology entry).
+	if len(s.hosts) >= maxHosts || s.nodes >= maxNodes || !s.reserve(2*len(host)+2*nodeOverhead) {
 		s.truncated = true
 		return nil
 	}
@@ -191,7 +206,7 @@ func (s *Store) addStr(set *set, v string) {
 	if _, ok := set.strs[v]; ok {
 		return
 	}
-	if len(set.strs) >= maxSetItems || !s.reserve(len(v)) {
+	if len(set.strs) >= maxSetItems || !s.reserve(len(v)+valueOverhead) {
 		s.truncated = true
 		return
 	}
@@ -206,7 +221,7 @@ func (s *Store) addInt(set *set, v int) {
 	if _, ok := set.ints[v]; ok {
 		return
 	}
-	if len(set.ints) >= maxSetItems {
+	if len(set.ints) >= maxSetItems || !s.reserve(numberSize) {
 		s.truncated = true
 		return
 	}
@@ -215,6 +230,7 @@ func (s *Store) addInt(set *set, v int) {
 
 // setURL records a node's URL, keeping the text budget in step.
 func (s *Store) setURL(n *node, u string) {
+	u = sanitize(u)
 	if u == n.url {
 		return
 	}
@@ -224,16 +240,30 @@ func (s *Store) setURL(n *node, u string) {
 	n.url = u
 }
 
-// clip keeps at most max bytes of v, cut on a UTF-8 boundary.
+// clip keeps at most max bytes of v, cut on a UTF-8 boundary, as a fresh copy
+// with control characters and invalid UTF-8 replaced. The copy matters: a
+// slice of a long URL would keep all of it in memory.
 func clip(v string, max int) string {
-	if len(v) <= max {
-		return v
+	if len(v) > max {
+		cut := max
+		for cut > 0 && !utf8.RuneStart(v[cut]) {
+			cut--
+		}
+		v = v[:cut]
 	}
-	cut := max
-	for cut > 0 && !utf8.RuneStart(v[cut]) {
-		cut--
-	}
-	return v[:cut]
+	return sanitize(v)
+}
+
+// sanitize returns a fresh copy of v with control characters and invalid
+// UTF-8 replaced by "?", so saving it as JSON needs no long escapes.
+func sanitize(v string) string {
+	v = strings.ToValidUTF8(v, "?")
+	return strings.Clone(strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == utf8.RuneError {
+			return '?'
+		}
+		return r
+	}, v))
 }
 
 // New returns an empty site map store.
@@ -373,15 +403,26 @@ func (s *Store) reset() {
 }
 
 // Snapshot serializes the rendered tree (which carries all aggregated state)
-// for persistence.
+// for persistence. HTML characters are not escaped, so the saved size stays
+// within maxSnapshot.
 func (s *Store) Snapshot() ([]byte, error) {
-	return json.Marshal(s.Tree())
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s.Tree()); err != nil {
+		return nil, err
+	}
+	return b.Bytes(), nil
 }
 
 // Restore rebuilds the internal aggregation tree from a snapshot.
 func (s *Store) Restore(data []byte) error {
 	if len(data) == 0 {
 		return nil
+	}
+	if len(data) > maxSnapshot() {
+		return fmt.Errorf("sitemap: the saved site map is %d bytes, more than the %d Hetty reads; starting with an empty map",
+			len(data), maxSnapshot())
 	}
 	var tree Tree
 	if err := json.Unmarshal(data, &tree); err != nil {
