@@ -516,13 +516,13 @@ Read these before you rely on the fork.
   limit of its own, so the memory check is approximate: it watches Hetty as a
   whole, and other one-step built-ins (a large typed array, say) can still
   allocate before the extension is stopped. Install only extensions you trust.
-- **The site map is capped.** It keeps up to 2,000 hosts, 100,000 paths and
-  32 MB of text, 32 path levels deep, with at most 50 values per list
-  (parameters, methods, statuses). Past a limit, new entries are not recorded
-  and the API marks the map as truncated; what is already there keeps
-  counting. Use project scope to keep it to the hosts you care about. A saved
-  site map over about 64 MB (possible only from before this limit) is not
-  loaded; Hetty starts with an empty map instead.
+- **The site map is capped.** It keeps up to 2,000 hosts and 100,000 paths,
+  32 path levels deep, with at most 50 values per list (parameters, methods,
+  statuses), and about 32 MB once saved. Past a limit, new entries are not
+  recorded and the API marks the map as truncated; what is already there
+  keeps counting. Use project scope to keep it to the hosts you care about. A
+  saved site map over about 32 MB (possible only from before this limit) is
+  not loaded; Hetty starts with an empty map instead.
 - **The Dashboard and asset graph do not see proxy or scanner results.** They
   are filled by recon tools, sweeps, monitors and workflows, so after a manual
   testing session the dashboard stays empty.
