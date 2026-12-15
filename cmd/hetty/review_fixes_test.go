@@ -124,3 +124,33 @@ func TestMonitorSnapshotKeyBoundedAndDistinct(t *testing.T) {
 		t.Errorf("different schedules share the snapshot key %q", a)
 	}
 }
+
+// Crawl & Scan actively attacks what it crawls, so it must stay on the target
+// even when the caller (like the Scanner page) sends no scope.
+func TestCrawlScanStaysOnTheTarget(t *testing.T) {
+	srv, done := setupAPI(t)
+	defer done()
+	var offTarget int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&offTarget, 1)
+		_, _ = w.Write([]byte("<html><body>someone else's site</body></html>"))
+	}))
+	defer other.Close()
+	// Same machine, different host name, so it is a different site.
+	otherURL := strings.Replace(other.URL, "127.0.0.1", "localhost", 1)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<html><body><a href="` + otherURL + `/page?q=1">partner</a></body></html>`))
+	}))
+	defer target.Close()
+
+	status, out := doReq(t, srv.URL, "POST", "/api/scanner/crawl-scan", map[string]interface{}{
+		"seed":    target.URL + "/",
+		"options": map[string]interface{}{"maxDepth": 2, "maxPages": 10},
+	})
+	if status != 200 {
+		t.Fatalf("crawl-scan status %d: %v", status, out)
+	}
+	if n := atomic.LoadInt32(&offTarget); n != 0 {
+		t.Fatalf("Crawl & Scan sent %d request(s) to a site other than the target", n)
+	}
+}

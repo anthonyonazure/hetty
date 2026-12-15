@@ -394,7 +394,9 @@ Hetty also keeps its own outbound connections honest:
 - Monitoring alerts and secure WebSocket connections through the proxy
   verify the server's certificate.
 - Distributed workers' tokens are never sent on to a redirected address.
-- The crawler does not follow redirects outside the crawl's scope.
+- The crawler does not follow redirects outside the crawl's scope, and
+  Crawl & Scan (which attacks what it crawls) always stays on the target's
+  host unless you list other hosts.
 - Reports and snapshots saved to a local folder stay inside that folder.
 
 The proxy port itself has no login, by design: anyone who can reach it can send

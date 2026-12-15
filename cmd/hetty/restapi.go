@@ -622,7 +622,15 @@ func (a *restAPI) handleScannerCrawlScan(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	crawl, err := a.spider.Crawl(r.Context(), body.Seed, optsOrDefault(body.Options))
+	// Everything this crawl finds is then actively scanned, so it must stay
+	// on the target: same host only unless the caller names the hosts. The
+	// Scanner page sends only page and depth limits, which left the scope
+	// open, so a link or redirect to another site would have been attacked.
+	opts := optsOrDefault(body.Options)
+	if len(opts.AllowedHosts) == 0 {
+		opts.SameHostOnly = true
+	}
+	crawl, err := a.spider.Crawl(r.Context(), body.Seed, opts)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
