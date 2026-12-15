@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -132,7 +133,12 @@ func (p *platform) probe(s monitor.Schedule) ([]string, error) {
 		}
 		var items []string
 		for _, step := range wf.Steps {
-			out, _ := p.workflowStep(ctx, s.Target, step)
+			out, err := p.workflowStep(ctx, s.Target, step)
+			// A refused step would shrink the result and look like a change,
+			// so fail the run instead (the monitor keeps its last snapshot).
+			if errors.Is(err, exttool.ErrRefused) {
+				return nil, err
+			}
 			items = append(items, outputLines(out)...)
 		}
 		return dedup(items), nil

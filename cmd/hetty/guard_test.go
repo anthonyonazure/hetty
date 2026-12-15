@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -71,16 +72,20 @@ func TestDefaultAddrIsLoopbackOnly(t *testing.T) {
 
 func TestGuardRefusesUnknownHost(t *testing.T) {
 	h := newGuardedRouter(t, "127.0.0.1", "")
-	hostname, _ := os.Hostname()
-
-	for _, host := range []string{
+	hosts := []string{
 		"attacker.example:8080",      // DNS rebinding
 		"attacker.example",           //
 		"localhost.attacker.example", // look-alike
 		"127.0.0.1.attacker.example", // look-alike
 		"hetty.proxy:8080",           // only valid through the proxy
-		hostname + ":8080",           // machine name is not trusted by default
-	} {
+	}
+	// The machine name is not trusted by default (unless it is literally
+	// localhost or an IP address, which are trusted anyway).
+	if hn := normaliseHostname(hostOnly(machineHostname())); hn != "" && hn != "localhost" && net.ParseIP(hn) == nil {
+		hosts = append(hosts, hn+":8080")
+	}
+
+	for _, host := range hosts {
 		if rec := send(t, h, "GET", host, "/api/x"); rec.Code != http.StatusForbidden {
 			t.Errorf("GET /api/x with Host %q: status %d, want 403", host, rec.Code)
 		}
@@ -225,5 +230,46 @@ func TestAllowedOriginsValidation(t *testing.T) {
 	}
 	if _, err := newAdminGuard("127.0.0.1", splitList(" http://a.example:8080 , https://b.example ")); err != nil {
 		t.Errorf("valid list refused: %v", err)
+	}
+}
+
+func machineHostname() string {
+	hn, _ := os.Hostname()
+	return hn
+}
+
+func TestGuardForbidsFramingByOtherSites(t *testing.T) {
+	h := newGuardedRouter(t, "127.0.0.1", "")
+	rec := send(t, h, "GET", "localhost:8080", "/")
+	if got := rec.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
+		t.Errorf("X-Frame-Options = %q, want SAMEORIGIN", got)
+	}
+	if got := rec.Header().Get("Content-Security-Policy"); got != "frame-ancestors 'self'" {
+		t.Errorf("Content-Security-Policy = %q, want frame-ancestors 'self'", got)
+	}
+}
+
+func TestAuthTokenDoesNotBlockCollaboratorCallbacks(t *testing.T) {
+	h := newGuardedRouter(t, "127.0.0.1", "s3cret")
+	if rec := send(t, h, "GET", "203.0.113.9", "/oob/abc"); rec.Code != http.StatusOK {
+		t.Errorf("OOB callback without token: status %d, want 200", rec.Code)
+	}
+	if rec := send(t, h, "GET", "localhost:8080", "/api/x"); rec.Code != http.StatusUnauthorized {
+		t.Errorf("API without token: status %d, want 401", rec.Code)
+	}
+	if rec := send(t, h, "GET", "localhost:8080", "/"); rec.Code != http.StatusUnauthorized {
+		t.Errorf("UI without token: status %d, want 401", rec.Code)
+	}
+}
+
+func TestProxiedRequestsToThisMachineGoToTheProxy(t *testing.T) {
+	h := newGuardedRouter(t, "127.0.0.1", "")
+	hn := machineHostname()
+	if hn == "" {
+		t.Skip("no hostname")
+	}
+	rec := send(t, h, "GET", hn+":3000", "http://"+hn+":3000/")
+	if rec.Header().Get("X-Reached") != "proxy" {
+		t.Errorf("proxied request to %s:3000 reached %q (status %d), want proxy", hn, rec.Header().Get("X-Reached"), rec.Code)
 	}
 }

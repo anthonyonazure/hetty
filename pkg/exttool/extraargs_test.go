@@ -2,6 +2,9 @@ package exttool
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -184,4 +187,102 @@ func TestListShowsAllowedExtras(t *testing.T) {
 		}
 	}
 	t.Fatal("nmap not listed")
+}
+
+func TestReadPathIsJudgedByWhereItPoints(t *testing.T) {
+	for _, v := range []string{
+		"//proc/self/environ", "/./proc/self/environ", "/tmp/../proc/1/cmdline",
+		"/var/run/secrets/kubernetes.io/serviceaccount/token", "/etc/ssl/private/key.pem",
+		"wordlists/../.env", "/Users/x/./.ssh/id_rsa",
+	} {
+		if got, err := ParseExtra("ffuf", "-w "+v); err == nil {
+			t.Errorf("ffuf -w %q accepted: %v", v, got)
+		}
+	}
+	// A symlink to a hidden file is judged by its destination.
+	dir := t.TempDir()
+	secret := filepath.Join(dir, ".secrets")
+	if err := os.WriteFile(secret, []byte("k=v\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "wordlist.txt")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if got, err := ParseExtra("ffuf", "-w "+link); err == nil {
+		t.Errorf("symlink to a hidden file accepted: %v", got)
+	}
+	// An ordinary wordlist next to it is fine.
+	plain := filepath.Join(dir, "common.txt")
+	if err := os.WriteFile(plain, []byte("admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseExtra("ffuf", "-w "+plain+":FUZZ"); err != nil {
+		t.Errorf("plain wordlist refused: %v", err)
+	}
+}
+
+func TestPathTargetsGetPathChecks(t *testing.T) {
+	r := NewRunner(DefaultCatalog(), time.Minute)
+	for _, tool := range []string{"gitleaks", "trufflehog", "trivy-fs", "trivy-config", "dnsgen"} {
+		for _, target := range []string{"/Users/x/.aws", "/proc/self/environ", "//proc/1/environ", "/home/u/project/.git/config"} {
+			if _, err := r.Start(context.Background(), tool, target, ""); err == nil || !errors.Is(err, ErrRefused) {
+				t.Errorf("%s with target %q: err = %v, want a refusal", tool, target, err)
+			}
+		}
+	}
+	// A normal project folder passes the target check (the tool may simply not
+	// be installed here, which is a different error).
+	if _, err := r.Start(context.Background(), "gitleaks", "/home/u/project", ""); errors.Is(err, ErrRefused) {
+		t.Errorf("gitleaks on a project folder refused: %v", err)
+	}
+}
+
+func TestGitleaksRedacts(t *testing.T) {
+	tool, _ := DefaultCatalog().Get("gitleaks")
+	if !strings.Contains(strings.Join(tool.Args, " "), "--redact") {
+		t.Fatalf("gitleaks args %v do not redact secrets", tool.Args)
+	}
+}
+
+func TestExtensionsAndWords(t *testing.T) {
+	if _, err := ParseExtra("ffuf", "-e .php,.bak,html"); err != nil {
+		t.Errorf("extensions refused: %v", err)
+	}
+	for _, extra := range []string{"-e .env/x", "-e ../a", "-severity .env"} {
+		tool := "ffuf"
+		if strings.HasPrefix(extra, "-severity") {
+			tool = "nuclei"
+		}
+		if got, err := ParseExtra(tool, extra); err == nil {
+			t.Errorf("ParseExtra(%s, %q) accepted %v", tool, extra, got)
+		}
+	}
+}
+
+func TestExtraFirstOrdering(t *testing.T) {
+	tool, _ := DefaultCatalog().Get("testssl")
+	got, err := buildArgs(tool, "example.com", "--fast")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[len(got)-1] != "example.com" {
+		t.Fatalf("testssl args %v: the target must come last", got)
+	}
+}
+
+func TestValidate(t *testing.T) {
+	c := DefaultCatalog()
+	if err := c.Validate("nmap", "", "-Pn"); err != nil {
+		t.Errorf("valid call refused: %v", err)
+	}
+	if err := c.Validate("nmap", "", "--script x"); !errors.Is(err, ErrRefused) {
+		t.Errorf("bad extra: err = %v, want a refusal", err)
+	}
+	if err := c.Validate("nmap", "-iL/tmp/x", ""); !errors.Is(err, ErrRefused) {
+		t.Errorf("bad target: err = %v, want a refusal", err)
+	}
+	if err := c.Validate("no-such-tool", "", ""); err == nil {
+		t.Error("unknown tool accepted")
+	}
 }

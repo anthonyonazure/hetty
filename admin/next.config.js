@@ -16,6 +16,10 @@ const nextConfig = {
   //
   // Production only: `output: "export"` is incompatible with rewrites, and the
   // rewrite below is what lets `next dev` reach a hetty running on 8080.
+  // Hetty only accepts API writes from its own origin, so start it with
+  // `--allowed-origins http://localhost:3000` while developing the UI. The
+  // destination is 127.0.0.1 because Hetty listens on IPv4 loopback by default
+  // and Node may resolve "localhost" to ::1 first.
   ...(isProduction
     ? { output: /** @type {const} */ ("export") }
     : {
@@ -23,7 +27,7 @@ const nextConfig = {
           return [
             {
               source: "/api/:path*",
-              destination: "http://localhost:8080/api/:path*",
+              destination: "http://127.0.0.1:8080/api/:path*",
             },
           ];
         },

@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 
 	"github.com/gorilla/mux"
@@ -88,6 +87,10 @@ func (g *adminGuard) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// Other sites may not frame Hetty's pages (clickjacking): a framed
+		// page's own requests would be same-origin and pass the checks below.
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
 		if !g.hostAllowed(r) {
 			http.Error(w, "Forbidden: unrecognised Host header. To reach Hetty under another name, "+
 				"start it with --allowed-origins.", http.StatusForbidden)
@@ -216,18 +219,16 @@ func splitList(s string) []string {
 // (as opposed to proxied traffic), with the request guard and, when a token is
 // set, the auth middleware installed. Every admin route is mounted on it.
 func newAdminSubrouter(router *mux.Router, listenHost, listenPort string, guard *adminGuard, authToken string) *mux.Router {
-	hostname, _ := os.Hostname()
 	adminRouter := router.MatcherFunc(func(req *http.Request, match *mux.RouteMatch) bool {
-		host, _, _ := net.SplitHostPort(req.Host)
-
 		// Serve local admin routes when either:
 		// - The `Host` is well-known, e.g. `hetty.proxy`, `localhost:[port]`
 		//   or the listen addr `[host]:[port]`.
 		// - The request is not for TLS proxying (e.g. no `CONNECT`) and not
 		//   for proxying an external URL. E.g. Request-Line (RFC 7230, Section 3.1.1)
 		//   has no scheme.
-		return strings.EqualFold(host, hostname) ||
-			req.Host == proxyHost ||
+		// The machine's own host name is no longer special-cased: proxied
+		// requests to other services on this machine go to the proxy.
+		return req.Host == proxyHost ||
 			req.Host == fmt.Sprintf("%v:%v", "localhost", listenPort) ||
 			req.Host == fmt.Sprintf("%v:%v", listenHost, listenPort) ||
 			req.Method != http.MethodConnect && !strings.HasPrefix(req.RequestURI, "http://")
@@ -239,8 +240,20 @@ func newAdminSubrouter(router *mux.Router, listenHost, listenPort string, guard 
 	// API (not proxied traffic) behind HTTP Basic auth (password == token) or a
 	// Bearer/X-Hetty-Token header. The pragmatic single-user alternative to RBAC
 	// when Hetty is bound to a network-reachable address.
+	// Collaborator callbacks come from target servers, which never hold the
+	// token, so /oob/ is left out.
 	if authToken != "" {
-		adminRouter.Use(authMiddleware(authToken))
+		auth := authMiddleware(authToken)
+		adminRouter.Use(func(next http.Handler) http.Handler {
+			guarded := auth(next)
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, oobPrefix) {
+					next.ServeHTTP(w, r)
+					return
+				}
+				guarded.ServeHTTP(w, r)
+			})
+		})
 	}
 
 	return adminRouter

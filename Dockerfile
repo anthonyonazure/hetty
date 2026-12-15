@@ -26,5 +26,11 @@ WORKDIR /app
 COPY --from=go-builder /app/hetty .
 
 ENTRYPOINT ["./hetty"]
+# Hetty listens on 127.0.0.1 by default, which is unreachable from outside a
+# container, so the image listens on every interface instead. Publish the port
+# to the host's loopback only, and set a token, for example:
+#   docker run -p 127.0.0.1:8080:8080 <image> --addr 0.0.0.0:8080 --auth-token <token>
+# (arguments given to docker run replace this default, so keep --addr.)
+CMD ["--addr", "0.0.0.0:8080"]
 
 EXPOSE 8080

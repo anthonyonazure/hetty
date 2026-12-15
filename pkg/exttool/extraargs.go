@@ -1,7 +1,9 @@
 package exttool
 
 import (
+	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -27,19 +29,33 @@ const (
 	// Number is a plain number (-rate 100).
 	Number
 	// Word is a short name or comma list (-severity high,critical): letters,
-	// digits and . _ , : + * = -, no slashes, not starting with a dash.
+	// digits and . _ , : + * = -, no slashes, starting with a letter or digit.
 	Word
-	// ReadPath is a local file the tool only reads, such as a wordlist. Hidden
-	// files and folders (any path part starting with a dot) are refused, which
-	// keeps keys and credentials such as ~/.ssh and ~/.aws out of reach, and so
-	// are the /proc, /dev and /sys pseudo-files (process environments hold API
-	// keys).
+	// Ext is a comma list of file extensions, with or without leading dots
+	// (-e .php,.bak).
+	Ext
+	// ReadPath is a local file the tool only reads, such as a wordlist. See
+	// safeReadPath for what is refused.
 	ReadPath
 )
 
+// ErrRefused marks errors for a target or extra argument the allow-list
+// refuses. Callers can tell these apart from a tool that failed to run.
+var ErrRefused = errors.New("exttool: refused")
+
+type refusedError struct{ msg string }
+
+func (e *refusedError) Error() string        { return e.msg }
+func (e *refusedError) Is(target error) bool { return target == ErrRefused }
+
+func refuse(format string, args ...interface{}) error {
+	return &refusedError{msg: fmt.Sprintf(format, args...)}
+}
+
 var (
 	numberRe   = regexp.MustCompile(`^[0-9]{1,9}(\.[0-9]{1,3})?$`)
-	wordRe     = regexp.MustCompile(`^[A-Za-z0-9.][A-Za-z0-9._,:+*=-]{0,199}$`)
+	wordRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._,:+*=-]{0,199}$`)
+	extRe      = regexp.MustCompile(`^\.?[A-Za-z0-9]{1,12}(,\.?[A-Za-z0-9]{1,12}){0,49}$`)
 	readPathRe = regexp.MustCompile(`^[A-Za-z0-9_./~+@][A-Za-z0-9_./~+@:=,-]{0,511}$`)
 )
 
@@ -109,26 +125,30 @@ var extraFlags = map[string]flagSet{
 	),
 	"gobuster": flags(
 		of(Switch, "-k", "-r", "-q", "-e", "-n", "--no-error", "--no-color"),
-		of(Word, "-x", "-s", "-b", "--timeout", "--delay"),
+		of(Word, "-s", "-b", "--timeout", "--delay"),
+		of(Ext, "-x"),
 		of(Number, "-t"),
 		of(ReadPath, "-w"),
 	),
 	"feroxbuster": flags(
 		of(Switch, "-k", "--insecure", "-q", "--quiet", "--silent", "-n", "--no-recursion",
 			"--auto-tune", "-r", "--redirects"),
-		of(Word, "-x", "-s", "-C", "-S", "--time-limit"),
+		of(Word, "-s", "-C", "-S", "--time-limit"),
+		of(Ext, "-x"),
 		of(Number, "-t", "-d", "--depth", "--rate-limit"),
 		of(ReadPath, "-w", "--wordlist"),
 	),
 	"ffuf": flags(
 		of(Switch, "-recursion", "-ac", "-s", "-c"),
-		of(Word, "-mc", "-ms", "-mw", "-ml", "-fc", "-fs", "-fw", "-fl", "-e", "-X"),
+		of(Word, "-mc", "-ms", "-mw", "-ml", "-fc", "-fs", "-fw", "-fl", "-X"),
+		of(Ext, "-e"),
 		of(Number, "-t", "-rate", "-recursion-depth", "-timeout", "-maxtime"),
 		of(ReadPath, "-w"),
 	),
 	"dirsearch": flags(
 		of(Switch, "-r", "-q", "--random-agent"),
-		of(Word, "-e", "-i", "-x"),
+		of(Word, "-i", "-x"),
+		of(Ext, "-e"),
 		of(Number, "-t", "-R", "--delay", "--max-rate"),
 		of(ReadPath, "-w"),
 	),
@@ -270,7 +290,7 @@ func ParseExtra(toolName, extra string) ([]string, error) {
 	}
 	set, ok := extraFlags[toolName]
 	if !ok || len(set) == 0 {
-		return nil, fmt.Errorf("exttool: %s does not accept extra arguments", toolName)
+		return nil, refuse("exttool: %s does not accept extra arguments", toolName)
 	}
 	for i := 0; i < len(toks); i++ {
 		tok := toks[i]
@@ -279,7 +299,7 @@ func ParseExtra(toolName, extra string) ([]string, error) {
 				continue
 			}
 			if i+1 >= len(toks) {
-				return nil, fmt.Errorf("exttool: %s needs a value", tok)
+				return nil, refuse("exttool: %s needs a value", tok)
 			}
 			if err := checkValue(tok, kind, toks[i+1]); err != nil {
 				return nil, err
@@ -296,7 +316,7 @@ func ParseExtra(toolName, extra string) ([]string, error) {
 				continue
 			}
 		}
-		return nil, fmt.Errorf("exttool: %q is not an allowed extra argument for %s (allowed: %s)",
+		return nil, refuse("exttool: %q is not an allowed extra argument for %s (allowed: %s)",
 			tok, toolName, strings.Join(AllowedExtra(toolName), " "))
 	}
 	return toks, nil
@@ -309,19 +329,49 @@ func checkValue(flag string, kind ArgKind, v string) error {
 		ok = numberRe.MatchString(v)
 	case Word:
 		ok = wordRe.MatchString(v)
+	case Ext:
+		ok = extRe.MatchString(v)
 	case ReadPath:
-		ok = readPathRe.MatchString(v) && !hasHiddenPart(v) && !isPseudoFile(v)
+		ok = readPathRe.MatchString(v) && safeReadPath(v)
 	}
 	if !ok {
-		return fmt.Errorf("exttool: %q is not an allowed value for %s", v, flag)
+		return refuse("exttool: %q is not an allowed value for %s", v, flag)
 	}
 	return nil
 }
 
-// hasHiddenPart reports whether any part of a path starts with a dot, other
-// than "." and "..".
+// sensitiveRoots hold pseudo-files (process environments carry API keys),
+// devices and system configuration that no wordlist or scan target needs.
+var sensitiveRoots = []string{
+	"/proc", "/dev", "/sys", "/run", "/var/run", "/etc",
+	"/private/etc", "/private/var/run", "/private/var/db",
+}
+
+// safeReadPath reports whether a tool may read p. The path is made absolute,
+// cleaned and, when it exists, resolved through symlinks, so spellings such
+// as //proc, /./proc or /tmp/../proc are judged by where they really point.
+// Hidden files and folders (any part starting with a dot, such as ~/.ssh or
+// ~/.aws) and the sensitiveRoots are refused.
+func safeReadPath(p string) bool {
+	abs, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return false
+	}
+	candidates := []string{abs}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		candidates = append(candidates, real)
+	}
+	for _, c := range candidates {
+		if hasHiddenPart(c) || isSensitive(c) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasHiddenPart reports whether any part of a cleaned path starts with a dot.
 func hasHiddenPart(p string) bool {
-	for _, part := range strings.Split(p, "/") {
+	for _, part := range strings.Split(p, string(filepath.Separator)) {
 		if strings.HasPrefix(part, ".") && part != "." && part != ".." {
 			return true
 		}
@@ -329,9 +379,10 @@ func hasHiddenPart(p string) bool {
 	return false
 }
 
-// isPseudoFile reports whether p points into /proc, /dev or /sys.
-func isPseudoFile(p string) bool {
-	for _, root := range []string{"/proc", "/dev", "/sys"} {
+// isSensitive reports whether a cleaned absolute path is inside one of the
+// sensitiveRoots.
+func isSensitive(p string) bool {
+	for _, root := range sensitiveRoots {
 		if p == root || strings.HasPrefix(p, root+"/") {
 			return true
 		}
@@ -344,12 +395,41 @@ func isPseudoFile(p string) bool {
 func CheckTarget(target string) error {
 	t := strings.TrimSpace(target)
 	if strings.HasPrefix(t, "-") {
-		return fmt.Errorf("exttool: a target cannot start with '-'")
+		return refuse("exttool: a target cannot start with '-'")
 	}
 	for _, r := range target {
 		if unicode.IsControl(r) {
-			return fmt.Errorf("exttool: the target contains a control character")
+			return refuse("exttool: the target contains a control character")
 		}
 	}
 	return nil
+}
+
+// checkToolTarget applies CheckTarget and, for tools whose target is a local
+// path (secret scanners, file-driven tools), the same rules as ReadPath values.
+func checkToolTarget(t Tool, target string) error {
+	if err := CheckTarget(target); err != nil {
+		return err
+	}
+	if t.TargetIsPath && strings.TrimSpace(target) != "" && !safeReadPath(strings.TrimSpace(target)) {
+		return refuse("exttool: %s cannot read %q (hidden files and system folders are off limits)", t.Name, target)
+	}
+	return nil
+}
+
+// Validate checks a tool call without running it: the tool must exist, and the
+// target (when given) and extra arguments must pass the allow-list. Used when
+// workflows and monitors are saved, so a bad step is caught up front.
+func (c *Catalog) Validate(toolName, target, extra string) error {
+	tool, ok := c.Get(toolName)
+	if !ok {
+		return fmt.Errorf("exttool: unknown tool %q", toolName)
+	}
+	if target != "" {
+		if err := checkToolTarget(tool, target); err != nil {
+			return err
+		}
+	}
+	_, err := ParseExtra(toolName, extra)
+	return err
 }

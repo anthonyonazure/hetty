@@ -23,6 +23,12 @@ type Tool struct {
 	Description string   `json:"description"`
 	Args        []string `json:"args"`        // argv template; {target} is substituted, extra args appended
 	NeedsTarget bool     `json:"needsTarget"` // whether a target value is required
+	// TargetIsPath marks tools whose target is a local file or folder; the
+	// target then gets the same checks as file-path arguments.
+	TargetIsPath bool `json:"targetIsPath,omitempty"`
+	// ExtraFirst puts extra arguments before the template, for tools that
+	// stop reading options at their first positional argument.
+	ExtraFirst bool `json:"-"`
 }
 
 // Info is a tool plus its detected availability.
@@ -80,7 +86,7 @@ var lookPath = func(binary string) (string, bool) {
 // The target must not read as an option, and every extra argument must be on
 // the tool's allow-list (see extraargs.go). No shell is involved.
 func buildArgs(t Tool, target, extra string) ([]string, error) {
-	if err := CheckTarget(target); err != nil {
+	if err := checkToolTarget(t, target); err != nil {
 		return nil, err
 	}
 	extras, err := ParseExtra(t.Name, extra)
@@ -88,10 +94,16 @@ func buildArgs(t Tool, target, extra string) ([]string, error) {
 		return nil, err
 	}
 	var args []string
+	if t.ExtraFirst {
+		args = append(args, extras...)
+	}
 	for _, a := range t.Args {
 		args = append(args, strings.ReplaceAll(a, "{target}", target))
 	}
-	return append(args, extras...), nil
+	if !t.ExtraFirst {
+		args = append(args, extras...)
+	}
+	return args, nil
 }
 
 // Job is a running or finished tool execution.
