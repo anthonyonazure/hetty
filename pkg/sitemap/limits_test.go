@@ -179,7 +179,7 @@ func TestRestoreAppliesLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	withLimits(t, 10, 100, 8, 128, 256, 10, 1<<20)
+	withLimits(t, 10, 100, 8, 128, 256, 10, 4<<20) // room to read it, few nodes to keep
 	s := New()
 	if err := s.Restore(snap); err != nil {
 		t.Fatal(err)
@@ -210,6 +210,7 @@ func TestSavedMapStaysWithinWhatRestoreReads(t *testing.T) {
 		"invalid UTF-8":      "\xff\xfe\xc3",
 		"HTML":               "<>&",
 		"quotes":             `"\`,
+		"line separators":    "  ",
 	} {
 		withLimits(t, 1000, 100000, 32, 128, 256, 50, 256<<10)
 		s := New()
@@ -224,8 +225,8 @@ func TestSavedMapStaysWithinWhatRestoreReads(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Escaping at most doubles the counted size.
-		if limit := 2*s.bytes + 1<<10; len(snap) > limit {
+		// The count is each value's saved size, escapes included.
+		if limit := s.bytes + 1<<10; len(snap) > limit {
 			t.Errorf("%s: saved as %d bytes for %d counted, want at most %d", name, len(snap), s.bytes, limit)
 		}
 		if err := New().Restore(snap); err != nil {
@@ -288,5 +289,35 @@ func TestStoredTextDoesNotPinTheURL(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Paths keep their identity: nothing is replaced, so paths that differ only in
+// unusual characters stay apart, no "?" (a query delimiter) is introduced, and
+// a save and load changes nothing.
+func TestUnusualCharactersKeepPathsApart(t *testing.T) {
+	s := New()
+	for _, p := range []string{"/a%01b", "/a%02b", "/a%E2%80%A8b", "/a%EF%BF%BDb", "/a%25b"} {
+		s.Add(Entry{URL: "https://ex.com" + p})
+	}
+	tree := s.Tree()
+	names := map[string]bool{}
+	for _, c := range tree.Hosts[0].Children {
+		names[c.Name] = true
+		if strings.Contains(c.Name, "?") || strings.Contains(c.URL, "?") {
+			t.Errorf("a %q appeared in %q / %q", "?", c.Name, c.URL)
+		}
+	}
+	if len(names) != 5 {
+		t.Fatalf("5 distinct paths became %d nodes: %v", len(names), names)
+	}
+	snap, _ := s.Snapshot()
+	again := New()
+	if err := again.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	snap2, _ := again.Snapshot()
+	if string(snap) != string(snap2) {
+		t.Fatal("saving and loading changed the map")
 	}
 }

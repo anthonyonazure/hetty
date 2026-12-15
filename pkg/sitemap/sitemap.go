@@ -40,10 +40,9 @@ const (
 	numberSize    = 12
 )
 
-// maxSnapshot bounds a saved map Restore will read. Saved text is at most
-// doubled by JSON escaping (quotes and backslashes; control characters and
-// invalid UTF-8 are replaced before storing), so Hetty never writes more.
-func maxSnapshot() int { return 2*maxBytes + 64<<10 }
+// maxSnapshot bounds a saved map Restore will read. The budget counts each
+// value at its saved size (jsonLen), so Hetty never writes more than this.
+func maxSnapshot() int { return maxBytes + 64<<10 }
 
 // Entry is a single observation to fold into the map.
 type Entry struct {
@@ -174,7 +173,7 @@ func (s *Store) reserve(n int) bool {
 
 // newChild adds a path node under parent, within the node and text limits.
 func (s *Store) newChild(parent *node, name, path string) *node {
-	if s.nodes >= maxNodes || !s.reserve(len(name)+len(path)+nodeOverhead) {
+	if s.nodes >= maxNodes || !s.reserve(jsonLen(name)+jsonLen(path)+nodeOverhead) {
 		s.truncated = true
 		return nil
 	}
@@ -187,7 +186,7 @@ func (s *Store) newChild(parent *node, name, path string) *node {
 // newHost adds a host, within the host, node and text limits.
 func (s *Store) newHost(host string) *hostAgg {
 	// The host is saved twice (its node and its technology entry).
-	if len(s.hosts) >= maxHosts || s.nodes >= maxNodes || !s.reserve(2*len(host)+2*nodeOverhead) {
+	if len(s.hosts) >= maxHosts || s.nodes >= maxNodes || !s.reserve(2*jsonLen(host)+2*nodeOverhead) {
 		s.truncated = true
 		return nil
 	}
@@ -206,7 +205,7 @@ func (s *Store) addStr(set *set, v string) {
 	if _, ok := set.strs[v]; ok {
 		return
 	}
-	if len(set.strs) >= maxSetItems || !s.reserve(len(v)+valueOverhead) {
+	if len(set.strs) >= maxSetItems || !s.reserve(jsonLen(v)+valueOverhead) {
 		s.truncated = true
 		return
 	}
@@ -230,19 +229,17 @@ func (s *Store) addInt(set *set, v int) {
 
 // setURL records a node's URL, keeping the text budget in step.
 func (s *Store) setURL(n *node, u string) {
-	u = sanitize(u)
 	if u == n.url {
 		return
 	}
-	if !s.reserve(len(u) - len(n.url)) {
+	if !s.reserve(jsonLen(u) - jsonLen(n.url)) {
 		return
 	}
 	n.url = u
 }
 
-// clip keeps at most max bytes of v, cut on a UTF-8 boundary, as a fresh copy
-// with control characters and invalid UTF-8 replaced. The copy matters: a
-// slice of a long URL would keep all of it in memory.
+// clip keeps at most max bytes of v, cut on a UTF-8 boundary, as a fresh
+// copy: a slice of a long URL would keep all of it in memory.
 func clip(v string, max int) string {
 	if len(v) > max {
 		cut := max
@@ -251,19 +248,30 @@ func clip(v string, max int) string {
 		}
 		v = v[:cut]
 	}
-	return sanitize(v)
+	return strings.Clone(v)
 }
 
-// sanitize returns a fresh copy of v with control characters and invalid
-// UTF-8 replaced by "?", so saving it as JSON needs no long escapes.
-func sanitize(v string) string {
-	v = strings.ToValidUTF8(v, "?")
-	return strings.Clone(strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r == utf8.RuneError {
-			return '?'
+// jsonLen is how many bytes v takes once saved as a JSON string (without its
+// quotes): control characters become six-byte escapes, quotes and
+// backslashes two bytes, invalid UTF-8 a three-byte replacement character.
+// Counting this, rather than changing the text, keeps every path as it was.
+func jsonLen(v string) int {
+	n := 0
+	for i := 0; i < len(v); {
+		r, size := utf8.DecodeRuneInString(v[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			n += 3
+		case r == '"' || r == '\\':
+			n += 2
+		case r < 0x20 || r == ' ' || r == ' ':
+			n += 6
+		default:
+			n += size
 		}
-		return r
-	}, v))
+		i += size
+	}
+	return n
 }
 
 // New returns an empty site map store.
