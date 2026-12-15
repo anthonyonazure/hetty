@@ -4,7 +4,7 @@ Hetty extensions are plain JavaScript files executed in an embedded, pure-Go
 ECMAScript runtime. Drop `*.js` files into `~/.hetty/extensions` (created on
 first run) and reload them from the **Extensions** tab in the web UI or via:
 
-    curl -X POST http://localhost:8080/api/extensions/reload
+    curl -X POST -H 'Content-Type: application/json' http://localhost:8080/api/extensions/reload
 
 ## The `hetty` host API
 

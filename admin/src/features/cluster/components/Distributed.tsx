@@ -96,7 +96,10 @@ export default function Distributed(): JSX.Element {
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
         Fan a target list out across worker nodes — each just another Hetty instance reachable over the network (spin
         them up however you like: cloud, Axiom, manual). The controller round-robins targets across the workers and
-        aggregates the results. Set each worker&apos;s <code>--auth-token</code> here if it has one.
+        aggregates the results. Hetty only listens on this machine by default, so start each worker with{" "}
+        <code>--addr 0.0.0.0:8080 --auth-token &lt;token&gt;</code> (plus{" "}
+        <code>--allowed-origins http://name:8080</code> if you address it by DNS name rather than IP), and set its token
+        here.
       </Typography>
       {error && (
         <Alert severity="error" sx={{ mb: 2 }}>

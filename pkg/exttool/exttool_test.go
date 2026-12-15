@@ -22,11 +22,21 @@ func TestCatalogGetAndList(t *testing.T) {
 }
 
 func TestBuildArgsSubstitution(t *testing.T) {
-	tool := Tool{Name: "x", Args: []string{"-u", "{target}", "--silent"}}
-	got := buildArgs(tool, "https://h.example/", "-t 50 -o out.txt")
-	want := []string{"-u", "https://h.example/", "--silent", "-t", "50", "-o", "out.txt"}
+	tool := Tool{Name: "ffuf", Args: []string{"-u", "{target}", "-s"}}
+	got, err := buildArgs(tool, "https://h.example/FUZZ", "-t 50 -mc 200,301")
+	if err != nil {
+		t.Fatalf("buildArgs: %v", err)
+	}
+	want := []string{"-u", "https://h.example/FUZZ", "-s", "-t", "50", "-mc", "200,301"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("buildArgs = %v, want %v", got, want)
+	}
+}
+
+func TestBuildArgsRefusesOutputFile(t *testing.T) {
+	tool := Tool{Name: "ffuf", Args: []string{"-u", "{target}"}}
+	if got, err := buildArgs(tool, "https://h.example/FUZZ", "-t 50 -o out.txt"); err == nil {
+		t.Fatalf("buildArgs accepted an output-file flag: %v", got)
 	}
 }
 

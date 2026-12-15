@@ -84,7 +84,7 @@ const ENTRIES: Entry[] = [
     title: "External Tools",
     category: "Platform",
     what: "Runs the real Kali/ProjectDiscovery arsenal (nmap, nuclei, subfinder, httpx, dalfox, sqlmap, gitleaks, ...) when installed on your machine, with live output. 55 tools detected on PATH.",
-    how: "External Tools → pick a tool (grayed = not installed) → target → optional extra args → Run. Output streams live; Stop cancels.",
+    how: "External Tools → pick a tool (grayed = not installed) → target → optional extra args (each tool lists the flags it accepts; flags that write files or run code are refused) → Run. Output streams live; Stop cancels.",
     good: "Real tool output, same as the terminal. nmap service/versions, nuclei findings, subfinder host lists.",
     bad: "'not installed' = the binary isn't on PATH (install it, e.g. apt/go install). A non-zero exit still shows captured output — read it; many tools 'fail' but printed useful results.",
     chain:

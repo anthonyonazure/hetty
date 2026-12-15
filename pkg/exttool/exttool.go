@@ -23,6 +23,12 @@ type Tool struct {
 	Description string   `json:"description"`
 	Args        []string `json:"args"`        // argv template; {target} is substituted, extra args appended
 	NeedsTarget bool     `json:"needsTarget"` // whether a target value is required
+	// TargetIsPath marks tools whose target is a local file or folder; the
+	// target then gets the same checks as file-path arguments.
+	TargetIsPath bool `json:"targetIsPath,omitempty"`
+	// ExtraFirst puts extra arguments before the template, for tools that
+	// stop reading options at their first positional argument.
+	ExtraFirst bool `json:"-"`
 }
 
 // Info is a tool plus its detected availability.
@@ -30,6 +36,8 @@ type Info struct {
 	Tool
 	Available bool   `json:"available"`
 	Path      string `json:"path,omitempty"`
+	// AllowedExtra lists the extra arguments the tool accepts (see extraargs.go).
+	AllowedExtra []string `json:"allowedExtra"`
 }
 
 // Catalog holds the registered tools.
@@ -60,7 +68,7 @@ func (c *Catalog) List() []Info {
 	out := make([]Info, 0, len(c.tools))
 	for _, t := range c.tools {
 		path, ok := lookPath(t.Binary)
-		out = append(out, Info{Tool: t, Available: ok, Path: path})
+		out = append(out, Info{Tool: t, Available: ok, Path: path, AllowedExtra: AllowedExtra(t.Name)})
 	}
 	return out
 }
@@ -75,16 +83,27 @@ var lookPath = func(binary string) (string, bool) {
 }
 
 // buildArgs renders a tool's argv template against target plus extra args.
-// Extra is split on whitespace into separate argv elements (no shell).
-func buildArgs(t Tool, target, extra string) []string {
+// The target must not read as an option, and every extra argument must be on
+// the tool's allow-list (see extraargs.go). No shell is involved.
+func buildArgs(t Tool, target, extra string) ([]string, error) {
+	if err := checkToolTarget(t, target); err != nil {
+		return nil, err
+	}
+	extras, err := ParseExtra(t.Name, extra)
+	if err != nil {
+		return nil, err
+	}
 	var args []string
+	if t.ExtraFirst {
+		args = append(args, extras...)
+	}
 	for _, a := range t.Args {
 		args = append(args, strings.ReplaceAll(a, "{target}", target))
 	}
-	for _, e := range strings.Fields(extra) {
-		args = append(args, e)
+	if !t.ExtraFirst {
+		args = append(args, extras...)
 	}
-	return args
+	return args, nil
 }
 
 // Job is a running or finished tool execution.
@@ -178,12 +197,14 @@ func (r *Runner) Start(parent context.Context, toolName, target, extra string) (
 	if tool.NeedsTarget && strings.TrimSpace(target) == "" {
 		return nil, fmt.Errorf("exttool: %s requires a target", toolName)
 	}
+	args, err := buildArgs(tool, target, extra)
+	if err != nil {
+		return nil, err
+	}
 	path, ok := lookPath(tool.Binary)
 	if !ok {
 		return nil, fmt.Errorf("exttool: %q is not installed (binary %q not found on PATH)", toolName, tool.Binary)
 	}
-
-	args := buildArgs(tool, target, extra)
 
 	r.mu.Lock()
 	r.seq++
@@ -243,13 +264,17 @@ func (r *Runner) RunSync(parent context.Context, toolName, target, extra string)
 	if tool.NeedsTarget && strings.TrimSpace(target) == "" {
 		return "", fmt.Errorf("exttool: %s requires a target", toolName)
 	}
+	args, err := buildArgs(tool, target, extra)
+	if err != nil {
+		return "", err
+	}
 	path, ok := lookPath(tool.Binary)
 	if !ok {
 		return "", fmt.Errorf("exttool: %q is not installed", toolName)
 	}
 	ctx, cancel := context.WithTimeout(parent, r.timeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, path, buildArgs(tool, target, extra)...).CombinedOutput()
+	out, err := exec.CommandContext(ctx, path, args...).CombinedOutput()
 	return string(out), err
 }
 

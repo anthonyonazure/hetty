@@ -1,9 +1,12 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/dstotijn/hetty/pkg/exttool"
 	"github.com/dstotijn/hetty/pkg/monitor"
 	"github.com/dstotijn/hetty/pkg/vault"
 	"github.com/dstotijn/hetty/pkg/workflow"
@@ -82,6 +85,10 @@ func (a *restAPI) handleMonitorSet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := a.validateScheduleTools(sc); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	saved, err := a.monitor.Set(&sc)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -141,6 +148,17 @@ func (a *restAPI) handleWorkflowSet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if a.exttools != nil {
+		for _, step := range wf.Steps {
+			if step.Type != "tool" {
+				continue
+			}
+			if err := a.exttools.Catalog().Validate(step.Name, "", step.Extra); err != nil {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("step %q: %v", step.Name, err))
+				return
+			}
+		}
+	}
 	if err := a.workflows.Set(wf); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -182,4 +200,20 @@ func (a *restAPI) handleWorkflowRun(w http.ResponseWriter, r *http.Request) {
 	}
 	res := a.workflowEngine.Run(r.Context(), wf, body.Target)
 	writeJSON(w, http.StatusOK, res)
+}
+
+// validateScheduleTools checks the external-tool parts of a monitor schedule
+// when it is saved, so a refused target or extra argument is reported now
+// instead of failing on every scheduled run.
+func (a *restAPI) validateScheduleTools(sc monitor.Schedule) error {
+	if a.exttools == nil {
+		return nil
+	}
+	switch {
+	case strings.HasPrefix(sc.Kind, "tool:"):
+		return a.exttools.Catalog().Validate(strings.TrimPrefix(sc.Kind, "tool:"), sc.Target, sc.Extra)
+	case strings.HasPrefix(sc.Kind, "workflow:"):
+		return exttool.CheckTarget(sc.Target)
+	}
+	return nil
 }

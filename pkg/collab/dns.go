@@ -65,7 +65,7 @@ func (s *Server) recordDNS(qname, remoteAddr string) {
 		Path:       qname,
 		Time:       time.Now().UTC(),
 	}
-	s.interactions[token] = append(s.interactions[token], interaction)
+	s.interactions[token] = capInteractions(append(s.interactions[token], interaction))
 }
 
 // ServeDNS reads DNS queries from conn and records them until the context is

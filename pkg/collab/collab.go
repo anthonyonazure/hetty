@@ -124,9 +124,19 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
+// maxPerToken bounds how many interactions are kept per token (oldest are
+// dropped), so a flood of callbacks cannot grow memory and storage without end.
+const maxPerToken = 500
+
 func (s *Server) record(token string, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	// Only tokens this server issued are recorded: the callback endpoint is
+	// open to the network, and arbitrary paths must not create new entries.
+	if _, ok := s.known[token]; !ok {
+		return
+	}
 
 	s.seq++
 	interaction := Interaction{
@@ -143,7 +153,14 @@ func (s *Server) record(token string, r *http.Request) {
 		Time:       time.Now().UTC(),
 	}
 
-	s.interactions[token] = append(s.interactions[token], interaction)
+	s.interactions[token] = capInteractions(append(s.interactions[token], interaction))
+}
+
+func capInteractions(list []Interaction) []Interaction {
+	if len(list) > maxPerToken {
+		return append([]Interaction(nil), list[len(list)-maxPerToken:]...)
+	}
+	return list
 }
 
 type collabSnapshot struct {

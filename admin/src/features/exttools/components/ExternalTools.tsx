@@ -11,6 +11,7 @@ interface ToolInfo {
   needsTarget: boolean;
   available: boolean;
   path?: string;
+  allowedExtra?: string[];
 }
 
 interface Job {
@@ -89,7 +90,8 @@ export default function ExternalTools(): JSX.Element {
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
         Run installed command-line tools (nmap, nikto, nuclei, wpscan, subfinder, sslscan, hydra, sqlmap, ...) against a
         target and stream the output here. Tools are detected on the host PATH — {availableCount} of {tools.length}{" "}
-        available. Arguments are passed without a shell (no injection); add tool-specific flags in “Extra args”.
+        available. Arguments are passed without a shell. For safety, “Extra args” only accepts each tool&apos;s listed
+        flags: nothing that writes files, loads scripts or plugins, or runs other programs.
       </Typography>
       {error && (
         <Alert severity="error" sx={{ mb: 2 }}>
@@ -127,6 +129,13 @@ export default function ExternalTools(): JSX.Element {
           value={extra}
           onChange={(e) => setExtra(e.target.value)}
           placeholder="e.g. -w /usr/share/wordlists/dirb/common.txt"
+          helperText={
+            selected
+              ? selected.allowedExtra && selected.allowedExtra.length > 0
+                ? `Allowed: ${selected.allowedExtra.join(" ")}`
+                : "This tool does not accept extra arguments."
+              : undefined
+          }
           sx={{ mb: 2 }}
           InputProps={{ sx: { fontFamily: "'JetBrains Mono', monospace", fontSize: 13 } }}
         />
