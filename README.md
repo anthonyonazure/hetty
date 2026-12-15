@@ -196,7 +196,7 @@ now.
 | **Hetty, this fork** | MIT, free | Yes | One self-hosted binary covering proxy, scanner, recon and AI agent access |
 | Hetty, upstream | MIT, free | No | A small, clean intercepting proxy |
 | [Burp Suite Community](https://portswigger.net/burp/communitydownload) | Proprietary, free | No (Burp Suite Professional, which is paid, has one); Intruder is rate limited | The industry standard manual workflow and the largest extension ecosystem |
-| [Caido](https://caido.io) | Proprietary, free plan with limits, paid plans | Through its official Scanner plugin | A fast, modern proxy with workflows and a plugin SDK |
+| [Caido](https://caido.io) | Proprietary, free plan with limits, paid plans | Through its Scanner plugin | A fast, modern proxy with workflows and a plugin SDK |
 | [ZAP](https://www.zaproxy.org) | Apache 2.0, free | Yes, mature | Free automated scanning with many years of field use and CI integrations |
 | [mitmproxy](https://mitmproxy.org) | MIT, free | No | Scriptable traffic inspection and modification in Python |
 
@@ -260,9 +260,10 @@ Node.js 16, so it cannot build this fork yet.
 
 4. **Trust the root certificate** to intercept HTTPS. Either add
    `~/.hetty/hetty_cert.pem` to your browser or system trust store yourself, or
-   run `hetty cert install`. Anyone holding that certificate's private key can
-   impersonate any website to your machine, so remove it with
-   `hetty cert uninstall` when you stop using Hetty.
+   run `./hetty cert install` (add `--firefox` or `--java` for those trust
+   stores). Anyone holding that certificate's private key can impersonate any
+   website to your machine, so remove it with `./hetty cert uninstall` when you
+   stop using Hetty.
 
 5. **Scan something you are allowed to test.** Open **Scanner, Scan URL**, or
    use **Send to Scanner** on a request in the log. Passive findings appear on
@@ -288,7 +289,8 @@ the fork's options. The full set:
 | `--verbose`, `--json` | Verbose logs, or logs as JSON |
 | `--version` | Print the version |
 
-Subcommands (each has its own `--help`):
+Subcommands (each has its own `--help`). The examples assume you copied the
+binary onto your `PATH`; from the repository folder, use `./hetty` instead.
 
 ```sh
 # Fail a CI job when a high or critical finding appears
@@ -356,11 +358,13 @@ Read these before you rely on the fork.
   default, and the web interface and API have no login unless you pass
   `--auth-token`. The fork's API can start scans and run the external tools with
   extra arguments, and it does not yet check which website a request came from,
-  so a malicious page open in your browser could reach it. Until that is fixed,
-  run with `--addr 127.0.0.1:8080`, set `--auth-token`, and stop Hetty when you
-  are not using it.
-- **Young code, one maintainer.** The fork's additions were written in a few
-  weeks in 2026. They have unit tests but little real-world use, unlike the
+  so a malicious page open in your browser could reach it. Until that is fixed
+  in code, these steps narrow the exposure but do not close it: run with
+  `--addr 127.0.0.1:8080` so other machines cannot reach Hetty, set
+  `--auth-token`, use a separate browser profile for testing, and stop Hetty
+  when you are not using it.
+- **Young code, one maintainer.** The fork's features were written over three
+  days in June 2026. They have unit tests but little real-world use, unlike the
   upstream proxy core.
 - **No releases.** No tagged versions, binaries or packages yet, and the
   GoReleaser and Docker files are not in working order for this fork.
@@ -384,8 +388,9 @@ Read these before you rely on the fork.
 - **Some features need things Hetty does not ship:** Chrome (JavaScript crawler,
   screenshots, `--chrome`), the external command line tools, a Metasploit RPC
   server, a Shodan key, or an Anthropic API key.
-- **Known interface bug:** since the Next.js 15 upgrade, the expanded sidebar
-  shows its labels as underlined browser links. The pages themselves work.
+- **Known interface bug:** the expanded sidebar shows its labels as underlined
+  browser links, most likely a leftover from the Next.js 15 upgrade. The pages
+  themselves work.
 - **Upstream documentation covers the core only.** [hetty.xyz/docs](https://hetty.xyz/docs)
   documents the proxy, intercept, sender, scope and projects. The fork's tools
   are documented in the in-app Guide and in this README.
