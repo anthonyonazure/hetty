@@ -45,6 +45,13 @@ type Engine struct {
 	lookupHost func(ctx context.Context, host string) ([]string, error)
 }
 
+// SetCheckRedirect controls which redirects the engine's HTTP requests follow
+// (as http.Client.CheckRedirect). Callers with a target allow-list use it so a
+// redirect cannot take a fingerprint request to a host outside the list.
+func (e *Engine) SetCheckRedirect(fn func(req *http.Request, via []*http.Request) error) {
+	e.httpClient.CheckRedirect = fn
+}
+
 // New returns a recon engine.
 func New() *Engine {
 	return &Engine{
