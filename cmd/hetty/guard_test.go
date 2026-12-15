@@ -273,3 +273,26 @@ func TestProxiedRequestsToThisMachineGoToTheProxy(t *testing.T) {
 		t.Errorf("proxied request to %s:3000 reached %q (status %d), want proxy", hn, rec.Header().Get("X-Reached"), rec.Code)
 	}
 }
+
+func TestExposureNeedsToken(t *testing.T) {
+	for _, h := range []string{"127.0.0.1", "localhost", "::1", "[::1]", "127.0.0.2"} {
+		if err := checkExposure(h, "", false); err != nil {
+			t.Errorf("loopback %q refused: %v", h, err)
+		}
+	}
+	for _, h := range []string{"", "0.0.0.0", "::", "192.168.1.5", "hetty.lab.example"} {
+		if err := checkExposure(h, "", false); err == nil {
+			t.Errorf("non-loopback %q allowed without a token", h)
+		}
+		if err := checkExposure(h, "s3cret", false); err != nil {
+			t.Errorf("non-loopback %q with a token refused: %v", h, err)
+		}
+		if err := checkExposure(h, "", true); err != nil {
+			t.Errorf("non-loopback %q with --insecure-no-auth refused: %v", h, err)
+		}
+	}
+	cmd, _ := NewHettyCommand()
+	if f := cmd.FlagSet.Lookup("insecure-no-auth"); f == nil || f.DefValue != "false" {
+		t.Fatalf("--insecure-no-auth flag missing or not off by default")
+	}
+}

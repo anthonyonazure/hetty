@@ -204,6 +204,33 @@ func isJSON(contentType string) bool {
 	return err == nil && mt == "application/json"
 }
 
+// isLoopbackHost reports whether a listen host only accepts connections from
+// this machine.
+func isLoopbackHost(h string) bool {
+	h = normaliseHostname(strings.TrimSuffix(strings.TrimPrefix(h, "["), "]"))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// checkExposure refuses to serve the admin UI and API on an address other
+// machines can reach unless a token protects it. Anyone who can reach an
+// unprotected Hetty can make it scan and run tools, and requests from other
+// machines carry no Origin header for the guard to judge.
+func checkExposure(listenHost, authToken string, allowNoAuth bool) error {
+	if authToken != "" || allowNoAuth || isLoopbackHost(listenHost) {
+		return nil
+	}
+	shown := listenHost
+	if shown == "" {
+		shown = "every interface"
+	}
+	return fmt.Errorf("refusing to listen on %s without --auth-token: other machines could drive Hetty's scanners "+
+		"and tools. Set --auth-token, or pass --insecure-no-auth if you really want an open instance", shown)
+}
+
 // splitList splits a comma-separated flag value.
 func splitList(s string) []string {
 	var out []string

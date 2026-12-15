@@ -58,3 +58,31 @@ func TestTokensAreUnique(t *testing.T) {
 		seen[tok] = true
 	}
 }
+
+func TestOnlyIssuedTokensAreRecordedOverHTTP(t *testing.T) {
+	s := collab.NewServer("http://x")
+	h := s.Handler()
+	for i := 0; i < 3; i++ {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/made-up-token", nil))
+	}
+	if n := s.InteractionCount("made-up-token"); n != 0 {
+		t.Fatalf("unissued token recorded %d interactions", n)
+	}
+	tok, _ := s.NewToken()
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/"+tok, nil))
+	if n := s.InteractionCount(tok); n != 1 {
+		t.Fatalf("issued token recorded %d interactions, want 1", n)
+	}
+}
+
+func TestInteractionsAreCapped(t *testing.T) {
+	s := collab.NewServer("http://x")
+	h := s.Handler()
+	tok, _ := s.NewToken()
+	for i := 0; i < 600; i++ {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/"+tok, nil))
+	}
+	if n := s.InteractionCount(tok); n != 500 {
+		t.Fatalf("stored %d interactions, want the cap of 500", n)
+	}
+}

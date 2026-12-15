@@ -117,6 +117,7 @@ type HettyCommand struct {
 	msfInsecure bool
 	authToken   string
 	allowedOrigins string
+	insecureNoAuth bool
 }
 
 func NewHettyCommand() (*ffcli.Command, *Config) {
@@ -149,6 +150,8 @@ func NewHettyCommand() (*ffcli.Command, *Config) {
 	fs.BoolVar(&cmd.msfInsecure, "msf-insecure", true, "Skip TLS verification for the Metasploit RPC endpoint (self-signed by default).")
 	fs.StringVar(&cmd.allowedOrigins, "allowed-origins", "",
 		"Comma-separated extra origins (e.g. \"http://hetty.lan:8080\") the admin UI and API accept, for reaching Hetty under a DNS name or from a dev server.")
+	fs.BoolVar(&cmd.insecureNoAuth, "insecure-no-auth", false,
+		"Allow listening on a non-loopback address without --auth-token. Anyone who can reach the port can then drive Hetty.")
 	fs.StringVar(&cmd.authToken, "auth-token", "", "Require this token (HTTP Basic password, Bearer, or X-Hetty-Token) for the admin UI + API. Recommended when binding to a non-localhost address.")
 
 	cmd.config.RegisterFlags(fs)
@@ -183,6 +186,12 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 	listenHost, listenPort, err := net.SplitHostPort(cmd.addr)
 	if err != nil {
 		mainLogger.Fatal("Failed to parse listening address.", zap.Error(err))
+	}
+	if err := checkExposure(listenHost, cmd.authToken, cmd.insecureNoAuth); err != nil {
+		mainLogger.Fatal("Unsafe listening address.", zap.Error(err))
+	}
+	if cmd.insecureNoAuth && cmd.authToken == "" && !isLoopbackHost(listenHost) {
+		mainLogger.Warn(fmt.Sprintf("Hetty is reachable on %v without a token (--insecure-no-auth).", cmd.addr))
 	}
 
 	url := fmt.Sprintf("http://%v:%v", listenHost, listenPort)

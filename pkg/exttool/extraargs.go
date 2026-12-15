@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"unicode"
@@ -56,7 +57,7 @@ func refuse(format string, args ...interface{}) error {
 var (
 	numberRe   = regexp.MustCompile(`^[0-9]{1,9}(\.[0-9]{1,3})?$`)
 	wordRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._,:+*=-]{0,199}$`)
-	extRe      = regexp.MustCompile(`^\.?[A-Za-z0-9]{1,12}(,\.?[A-Za-z0-9]{1,12}){0,49}$`)
+	extRe      = regexp.MustCompile(`^\.?[A-Za-z0-9]{1,12}(\.[A-Za-z0-9]{1,12})*(,\.?[A-Za-z0-9]{1,12}(\.[A-Za-z0-9]{1,12})*){0,49}$`)
 	readPathRe = regexp.MustCompile(`^[A-Za-z0-9_./~+@][A-Za-z0-9_./~+@:=,-]{0,511}$`)
 )
 
@@ -342,34 +343,42 @@ func checkValue(flag string, kind ArgKind, v string) error {
 }
 
 // sensitiveRoots hold pseudo-files (process environments carry API keys),
-// devices and system configuration that no wordlist or scan target needs.
+// devices, system configuration and credential stores that no wordlist or scan
+// target needs. This is a best-effort list on top of the hidden-file rule; the
+// real boundary is that only you (or a holder of --auth-token) can reach the
+// tool runner at all.
 var sensitiveRoots = []string{
 	"/proc", "/dev", "/sys", "/run", "/var/run", "/etc",
-	"/private/etc", "/private/var/run", "/private/var/db",
+	"/private/etc", "/private/var/run", "/private/var/db", "/Library/Keychains",
 }
 
-// safeReadPath reports whether a tool may read p. The path is made absolute,
-// cleaned and, when it exists, resolved through symlinks, so spellings such
-// as //proc, /./proc or /tmp/../proc are judged by where they really point.
-// Hidden files and folders (any part starting with a dot, such as ~/.ssh or
-// ~/.aws) and the sensitiveRoots are refused. Some tools accept a suffix after
-// the path (ffuf's "wordlist.txt:FUZZ"), so the part before the last colon is
-// judged too.
+// homeSensitive are credential stores under the home folder without a dot in
+// their name.
+var homeSensitive = []string{"Library/Keychains", "Library/Cookies"}
+
+// allowedUnderSensitive are exceptions inside sensitiveRoots (removable media).
+var allowedUnderSensitive = []string{"/run/media", "/media"}
+
+// safeReadPath reports whether a tool may read p. Every colon-separated prefix
+// is judged (ffuf reads "wordlist.txt:FUZZ" up to the first colon, other tools
+// up to the last). Each is made absolute, cleaned and resolved through
+// symlinks, including symlinked parent folders of a path that does not exist
+// yet, so spellings such as //proc, /./proc or /tmp/../proc are judged by where
+// they really point. Hidden files and folders (any part starting with a dot,
+// such as ~/.ssh or ~/.aws) and the sensitive locations are refused.
 func safeReadPath(p string) bool {
 	paths := []string{p}
-	if i := strings.LastIndex(p, ":"); i > 0 {
-		paths = append(paths, p[:i])
+	for i := 0; i < len(p); i++ {
+		if p[i] == ':' && i > 0 {
+			paths = append(paths, p[:i])
+		}
 	}
 	for _, path := range paths {
 		abs, err := filepath.Abs(filepath.Clean(path))
 		if err != nil {
 			return false
 		}
-		candidates := []string{abs}
-		if real, err := filepath.EvalSymlinks(abs); err == nil {
-			candidates = append(candidates, real)
-		}
-		for _, c := range candidates {
+		for _, c := range []string{abs, resolveExisting(abs)} {
 			if hasHiddenPart(c) || isSensitive(c) {
 				return false
 			}
@@ -378,14 +387,44 @@ func safeReadPath(p string) bool {
 	return true
 }
 
-// isLocalPath reports whether target names an existing local file or folder
-// (and is not a URL). Many tools read a file when given one as their target.
-func isLocalPath(target string) bool {
-	if target == "" || strings.Contains(target, "://") {
-		return false
+// resolveExisting resolves symlinks in the longest existing prefix of an
+// absolute path and re-attaches the rest.
+func resolveExisting(abs string) string {
+	rest := ""
+	cur := abs
+	for {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(real, rest)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
 	}
-	_, err := os.Lstat(target)
-	return err == nil
+}
+
+// localPaths returns the parts of a target that name local files or folders:
+// the whole target, each comma-separated item (some tools take lists that
+// may mix hosts and files), and file:// URLs.
+func localPaths(target string) []string {
+	var out []string
+	items := append([]string{target}, strings.Split(target, ",")...)
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if strings.HasPrefix(strings.ToLower(item), "file://") {
+			out = append(out, item[len("file://"):])
+			continue
+		}
+		if item == "" || strings.Contains(item, "://") {
+			continue
+		}
+		if _, err := os.Lstat(item); err == nil {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // hasHiddenPart reports whether any part of a cleaned path starts with a dot.
@@ -399,11 +438,59 @@ func hasHiddenPart(p string) bool {
 }
 
 // isSensitive reports whether a cleaned absolute path is inside one of the
-// sensitiveRoots.
+// sensitive locations. macOS and Windows file systems ignore case, so the
+// comparison does too there.
 func isSensitive(p string) bool {
-	for _, root := range sensitiveRoots {
-		if p == root || strings.HasPrefix(p, root+"/") {
+	fold := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+	norm := func(s string) string {
+		if fold {
+			return strings.ToLower(s)
+		}
+		return s
+	}
+	under := func(path, root string) bool {
+		path, root = norm(path), norm(root)
+		return path == root || strings.HasPrefix(path, root+"/")
+	}
+	for _, ok := range allowedUnderSensitive {
+		if under(p, ok) {
+			return false
+		}
+	}
+	roots := append([]string(nil), sensitiveRoots...)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, h := range homeSensitive {
+			roots = append(roots, filepath.Join(home, h))
+		}
+	}
+	for _, root := range roots {
+		if under(p, root) {
 			return true
+		}
+	}
+	return false
+}
+
+// isBroadFolder reports whether a folder is the root of the file system, the
+// home folder, or a folder that contains the home folder. Scanning one of
+// these with a secret scanner would sweep up every credential on the machine.
+func isBroadFolder(p string) bool {
+	abs, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return true
+	}
+	for _, c := range []string{abs, resolveExisting(abs)} {
+		if c == string(filepath.Separator) || filepath.Dir(c) == c {
+			return true
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			home = filepath.Clean(home)
+			if realHome, err := filepath.EvalSymlinks(home); err == nil {
+				home = realHome
+			}
+			if c == home || strings.HasPrefix(home, c+string(filepath.Separator)) {
+				return true
+			}
 		}
 	}
 	return false
@@ -432,8 +519,20 @@ func checkToolTarget(t Tool, target string) error {
 		return err
 	}
 	tt := strings.TrimSpace(target)
-	if tt != "" && (t.TargetIsPath || isLocalPath(tt)) && !safeReadPath(tt) {
-		return refuse("exttool: %s cannot read %q (hidden files and system folders are off limits)", t.Name, target)
+	if tt == "" {
+		return nil
+	}
+	paths := localPaths(tt)
+	if t.TargetIsPath {
+		paths = append(paths, tt)
+		if isBroadFolder(tt) {
+			return refuse("exttool: %s cannot scan %q; choose a project folder rather than the whole disk or home folder", t.Name, target)
+		}
+	}
+	for _, p := range paths {
+		if !safeReadPath(p) {
+			return refuse("exttool: %s cannot read %q (hidden files and system folders are off limits)", t.Name, target)
+		}
 	}
 	return nil
 }

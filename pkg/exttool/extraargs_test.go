@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -313,5 +314,101 @@ func TestExistingLocalTargetsGetPathChecks(t *testing.T) {
 		if _, err := buildArgs(tl, target, ""); err != nil {
 			t.Errorf("httpx with target %q: %v", target, err)
 		}
+	}
+}
+
+func TestReadPathEveryColonPrefixAndSymlinkedParents(t *testing.T) {
+	dir := t.TempDir()
+	hidden := filepath.Join(dir, ".hidden")
+	if err := os.Mkdir(hidden, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lnk := filepath.Join(dir, "lnk")
+	if err := os.Symlink(hidden, lnk); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	for _, v := range []string{
+		lnk + "/known_hosts:FUZZ:X", // ffuf reads up to the first colon
+		lnk + "/not-there-yet.txt",  // symlinked parent, file does not exist
+		"/etc/passwd:A:B",
+	} {
+		if got, err := ParseExtra("ffuf", "-w "+v); err == nil {
+			t.Errorf("ffuf -w %q accepted: %v", v, got)
+		}
+	}
+}
+
+func TestSensitiveLocations(t *testing.T) {
+	if !isSensitive("/run/secrets/token") || isSensitive("/run/media/usb/list.txt") {
+		t.Error("/run handling wrong: secrets must be refused, removable media allowed")
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if !isSensitive(filepath.Join(home, "Library/Keychains/login.keychain-db")) {
+			t.Error("macOS keychain folder not refused")
+		}
+	}
+	if runtime.GOOS == "darwin" && !isSensitive("/PRIVATE/ETC/hosts") {
+		t.Error("case-insensitive spelling of /private/etc not refused on macOS")
+	}
+}
+
+func TestTargetListsAndFileURLs(t *testing.T) {
+	dir := t.TempDir()
+	hidden := filepath.Join(dir, ".secret")
+	if err := os.WriteFile(hidden, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ tool, target string }{
+		{"rustscan", "127.0.0.1," + hidden},
+		{"trivy-repo", "file://" + hidden},
+		{"trivy-repo", "file:///etc"},
+	} {
+		tl, _ := DefaultCatalog().Get(c.tool)
+		if _, err := buildArgs(tl, c.target, ""); !errors.Is(err, ErrRefused) {
+			t.Errorf("%s with target %q: err = %v, want a refusal", c.tool, c.target, err)
+		}
+	}
+}
+
+func TestScannersRefuseWholeDiskAndHome(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home folder")
+	}
+	targets := []string{"/", home, filepath.Dir(home)}
+	for _, tool := range []string{"trufflehog", "gitleaks", "trivy-fs"} {
+		tl, _ := DefaultCatalog().Get(tool)
+		for _, target := range targets {
+			if _, err := buildArgs(tl, target, ""); !errors.Is(err, ErrRefused) {
+				t.Errorf("%s with target %q: err = %v, want a refusal", tool, target, err)
+			}
+		}
+	}
+	// A project folder is fine.
+	tl, _ := DefaultCatalog().Get("trufflehog")
+	if _, err := buildArgs(tl, t.TempDir(), ""); err != nil {
+		t.Errorf("trufflehog on a project folder: %v", err)
+	}
+}
+
+func TestMultiPartExtensions(t *testing.T) {
+	if _, err := ParseExtra("gobuster", "-x tar.gz,php,.bak"); err != nil {
+		t.Errorf("multi-part extensions refused: %v", err)
+	}
+}
+
+// Relative paths are judged against Hetty's working folder: a bare file name
+// inside a hidden folder is still a hidden file.
+func TestRelativePathsAreJudgedFromTheWorkingFolder(t *testing.T) {
+	hidden := filepath.Join(t.TempDir(), ".config")
+	if err := os.Mkdir(hidden, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hidden, "list.txt"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(hidden)
+	if got, err := ParseExtra("ffuf", "-w list.txt"); err == nil {
+		t.Errorf("relative file in a hidden working folder accepted: %v", got)
 	}
 }
