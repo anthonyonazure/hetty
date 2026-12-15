@@ -118,14 +118,18 @@ func isLocalAddress(ip net.IP) bool {
 
 // newSendClient is the HTTP client behind hetty.send: every request and every
 // redirect is checked against the policy, and Hetty's own address is refused
-// at connection time.
+// at connection time. It connects directly: through an environment proxy, the
+// address check would see only the proxy's address.
 func newSendClient(p *sendPolicy) *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, Control: p.refuseSelf}
 	return &http.Client{
 		Transport: &http.Transport{
-			Proxy:               http.ProxyFromEnvironment,
+			Proxy:               nil,
 			DialContext:         dialer.DialContext,
 			TLSHandshakeTimeout: 10 * time.Second,
+			MaxIdleConns:        16,
+			MaxIdleConnsPerHost: 2,
+			IdleConnTimeout:     30 * time.Second,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {

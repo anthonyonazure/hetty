@@ -61,7 +61,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	// Dial the target.
 	var serverConn net.Conn
-	dialer := &net.Dialer{Timeout: 30 * time.Second}
+	dialer := &net.Dialer{Timeout: 30 * time.Second, Control: selfGuard(p.selfPort)}
 	if useTLS {
 		serverName := hostname
 		// Verify the upstream certificate, as the proxy does for ordinary

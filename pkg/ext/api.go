@@ -51,6 +51,9 @@ type Extension struct {
 	// stopped names the limit the extension went over; it then does nothing
 	// until extensions are reloaded.
 	stopped string
+	// publish holds registrations other parts of Hetty can call at any time
+	// (Intruder payload functions), made only once loading has succeeded.
+	publish []func()
 }
 
 // isInterrupted reports whether err is a call stopped by a limit.
@@ -353,6 +356,9 @@ func (ext *Extension) runRequestHooks(rt *scan.RequestTemplate) (changed bool) {
 	ext.curReq = rt
 	defer func() { ext.curReq = nil }()
 
+	// Changes are read into a copy and applied only when everything,
+	// reading them included, finished: reading can run more of the script.
+	staged := rt.Clone()
 	err := ext.guard(callTimeout, func(ctx context.Context) error {
 		ext.callCtx = withSendTarget(ctx, rt.URL)
 		obj := ext.requestObject(rt)
@@ -364,8 +370,7 @@ func (ext *Extension) runRequestHooks(rt *scan.RequestTemplate) (changed bool) {
 				ext.engine.logger.Errorw("Extension request hook error.", "ext", ext.name, "error", err)
 			}
 		}
-		// Only hooks that finished have their changes applied.
-		ext.readRequestObject(obj, rt)
+		ext.readRequestObject(obj, staged)
 		return nil
 	})
 	if err != nil {
@@ -375,6 +380,7 @@ func (ext *Extension) runRequestHooks(rt *scan.RequestTemplate) (changed bool) {
 		return false
 	}
 
+	*rt = *staged
 	return true
 }
 
@@ -391,6 +397,11 @@ func (ext *Extension) runResponseHooks(reqTmpl *scan.RequestTemplate, sr *scan.R
 	ext.curReq = reqTmpl
 	defer func() { ext.curReq = nil }()
 
+	// Changes are read into a copy and applied only when everything,
+	// reading them included, finished: reading can run more of the script.
+	staged := *sr
+	staged.Header = sr.Header.Clone()
+	staged.Body = append([]byte(nil), sr.Body...)
 	err := ext.guard(callTimeout, func(ctx context.Context) error {
 		var reqObj goja.Value = goja.Undefined()
 		if reqTmpl != nil {
@@ -407,8 +418,7 @@ func (ext *Extension) runResponseHooks(reqTmpl *scan.RequestTemplate, sr *scan.R
 				ext.engine.logger.Errorw("Extension response hook error.", "ext", ext.name, "error", err)
 			}
 		}
-		// Only hooks that finished have their changes applied.
-		ext.readResponseObject(resObj, sr)
+		ext.readResponseObject(resObj, &staged)
 		return nil
 	})
 	if err != nil {
@@ -418,6 +428,7 @@ func (ext *Extension) runResponseHooks(reqTmpl *scan.RequestTemplate, sr *scan.R
 		return false
 	}
 
+	*sr = staged
 	return true
 }
 
@@ -592,7 +603,7 @@ func (ext *Extension) registerPayloadProcessor(e *Engine, call goja.FunctionCall
 	}
 	id := getStringDefault(obj, "id", "ext-processor")
 	fullID := "ext:" + ext.name + ":" + id
-	e.intruder.RegisterProcessor(fullID, func(payload string) (string, error) {
+	process := func(payload string) (string, error) {
 		ext.mu.Lock()
 		defer ext.mu.Unlock()
 		var out string
@@ -605,7 +616,9 @@ func (ext *Extension) registerPayloadProcessor(e *Engine, call goja.FunctionCall
 			return nil
 		})
 		return out, err
-	})
+	}
+	// Published only once the extension has loaded (see load).
+	ext.publish = append(ext.publish, func() { e.intruder.RegisterProcessor(fullID, process) })
 }
 
 func (ext *Extension) registerPayloadGenerator(e *Engine, call goja.FunctionCall) {
@@ -623,7 +636,7 @@ func (ext *Extension) registerPayloadGenerator(e *Engine, call goja.FunctionCall
 	}
 	id := getStringDefault(obj, "id", "ext-generator")
 	fullID := "ext:" + ext.name + ":" + id
-	e.intruder.RegisterGenerator(fullID, func() ([]string, error) {
+	generate := func() ([]string, error) {
 		ext.mu.Lock()
 		defer ext.mu.Unlock()
 		var out []string
@@ -636,7 +649,9 @@ func (ext *Extension) registerPayloadGenerator(e *Engine, call goja.FunctionCall
 			return nil
 		})
 		return out, err
-	})
+	}
+	// Published only once the extension has loaded (see load).
+	ext.publish = append(ext.publish, func() { e.intruder.RegisterGenerator(fullID, generate) })
 }
 
 func (ext *Extension) runAction(a extAction, req ActionRequest) (res ActionResult, err error) {

@@ -2,9 +2,12 @@ package ext
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"runtime/metrics"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -102,69 +105,192 @@ func (ext *Extension) guard(timeout time.Duration, fn func(ctx context.Context) 
 		}
 	}()
 
-	// Cleanup runs however fn ends: reading a value the script returned can
-	// run more of its code, which can throw (a Go panic here).
+	// The call, and turning whatever it returned or threw into plain text,
+	// both run while the watchdog is still on: an error's text can come from
+	// the script's own toString, which is more of its code.
+	ext.callCtx = ctx
+	err = runInert(ctx, fn)
+	ext.callCtx = nil
+
+	close(done)
+	wg.Wait() // no Interrupt can arrive after this
+	ext.vm.ClearInterrupt()
+	if over != "" {
+		ext.stopped = over
+		ext.engine.logger.Errorw("Extension stopped: it went over its limit. It stays off until extensions are reloaded.",
+			"ext", ext.name, "limit", over)
+		return &limitError{what: over}
+	}
+	return err
+}
+
+// runInert runs fn and returns any error or panic as plain text, so nothing
+// handed back can run more of the script later.
+func runInert(ctx context.Context, fn func(ctx context.Context) error) (err error) {
 	defer func() {
-		r := recover()
-		ext.callCtx = nil
-		close(done)
-		wg.Wait() // no Interrupt can arrive after this
-		ext.vm.ClearInterrupt()
-		switch {
-		case over != "":
-			ext.stopped = over
-			ext.engine.logger.Errorw("Extension stopped: it went over its limit. It stays off until extensions are reloaded.",
-				"ext", ext.name, "limit", over)
-			err = &limitError{what: over}
-		case r != nil:
-			err = fmt.Errorf("extension error: %v", r)
+		if r := recover(); r != nil {
+			err = inertError(r)
 		}
 	}()
+	if e := fn(ctx); e != nil {
+		return inertError(e)
+	}
+	return nil
+}
 
-	ext.callCtx = ctx
-	return fn(ctx)
+// inertError describes v (an error, a panic value or a thrown JavaScript
+// value) as plain text, at most 1 KB.
+func inertError(v interface{}) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("extension error")
+		}
+	}()
+	var msg string
+	switch x := v.(type) {
+	case *goja.InterruptedError:
+		msg = "interrupted"
+	case error:
+		msg = x.Error()
+	default:
+		msg = fmt.Sprint(x)
+	}
+	return errors.New("extension error: " + clipString(msg, 1<<10))
 }
 
 // limitBuiltins puts a size check in front of built-ins that build a large
 // string or array in a single step, which no interrupt can stop part way.
+//
+// Each reads its inputs exactly once, so a value that changes between reads
+// (a getter, a toString) cannot pass the check at one size and run at another.
+// repeat, padStart and padEnd convert their inputs to plain values, check, and
+// hand those to the original; join and fill are done here, counting the real
+// result as they go.
 func limitBuiltins(vm *goja.Runtime) {
+	tooBig := func(name string) {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: the result would be over %d, the extension size limit", name, maxBuiltResult)))
+	}
+	over := func(n float64) bool { return n > float64(maxBuiltResult) || math.IsNaN(n) }
 	proto := func(name string) *goja.Object {
 		return vm.Get(name).ToObject(vm).Get("prototype").ToObject(vm)
 	}
-	wrap := func(obj *goja.Object, name string, size func(call goja.FunctionCall) float64) {
-		orig, ok := goja.AssertFunction(obj.Get(name))
-		if !ok {
-			return
+	thisString := func(name string, this goja.Value) string {
+		if goja.IsUndefined(this) || goja.IsNull(this) {
+			panic(vm.NewTypeError("String.prototype." + name + " called on null or undefined"))
 		}
-		_ = obj.Set(name, func(call goja.FunctionCall) goja.Value {
-			if n := size(call); n > float64(maxBuiltResult) || math.IsNaN(n) {
-				panic(vm.NewTypeError(fmt.Sprintf("%s: the result would be over %d, the extension size limit", name, maxBuiltResult)))
+		return this.String()
+	}
+
+	str := proto("String")
+	if orig, ok := goja.AssertFunction(str.Get("repeat")); ok {
+		_ = str.Set("repeat", func(call goja.FunctionCall) goja.Value {
+			s := thisString("repeat", call.This)
+			n := call.Argument(0).ToFloat()
+			if over(float64(len(s)) * n) {
+				tooBig("repeat")
 			}
-			v, err := orig(call.This, call.Arguments...)
+			v, err := orig(vm.ToValue(s), vm.ToValue(n))
 			if err != nil {
 				panic(err)
 			}
 			return v
 		})
 	}
-	strLen := func(v goja.Value) float64 { return float64(len(v.String())) }
-	arrLen := func(v goja.Value) float64 {
-		return float64(v.ToObject(vm).Get("length").ToInteger())
+	for _, name := range []string{"padStart", "padEnd"} {
+		name := name
+		orig, ok := goja.AssertFunction(str.Get(name))
+		if !ok {
+			continue
+		}
+		_ = str.Set(name, func(call goja.FunctionCall) goja.Value {
+			s := thisString(name, call.This)
+			target := call.Argument(0).ToFloat()
+			args := []goja.Value{vm.ToValue(target)}
+			if pad := call.Argument(1); !goja.IsUndefined(pad) {
+				args = append(args, vm.ToValue(pad.String()))
+			}
+			if over(target) {
+				tooBig(name)
+			}
+			v, err := orig(vm.ToValue(s), args...)
+			if err != nil {
+				panic(err)
+			}
+			return v
+		})
 	}
 
-	str := proto("String")
-	wrap(str, "repeat", func(c goja.FunctionCall) float64 { return strLen(c.This) * c.Argument(0).ToFloat() })
-	wrap(str, "padStart", func(c goja.FunctionCall) float64 { return c.Argument(0).ToFloat() })
-	wrap(str, "padEnd", func(c goja.FunctionCall) float64 { return c.Argument(0).ToFloat() })
-
 	arr := proto("Array")
-	wrap(arr, "fill", func(c goja.FunctionCall) float64 { return arrLen(c.This) })
-	wrap(arr, "join", func(c goja.FunctionCall) float64 {
-		sep := 1.0
-		if a := c.Argument(0); !goja.IsUndefined(a) {
-			sep = strLen(a)
+	length := func(o *goja.Object) int64 {
+		n := o.Get("length")
+		if n == nil {
+			return 0
 		}
-		return arrLen(c.This) * math.Max(sep, 1)
+		l := n.ToFloat()
+		if math.IsNaN(l) || l <= 0 {
+			return 0
+		}
+		return int64(math.Min(l, 1<<53-1))
+	}
+	// relative turns a start or end argument into an index (as the spec does).
+	relative := func(v goja.Value, n, def int64) int64 {
+		if goja.IsUndefined(v) {
+			return def
+		}
+		r := v.ToFloat()
+		switch {
+		case math.IsNaN(r):
+			return 0
+		case r < 0:
+			return int64(math.Max(float64(n)+math.Max(r, -1<<62), 0))
+		default:
+			return int64(math.Min(r, float64(n)))
+		}
+	}
+	_ = arr.Set("fill", func(call goja.FunctionCall) goja.Value {
+		o := call.This.ToObject(vm)
+		n := length(o)
+		value := call.Argument(0)
+		start, end := relative(call.Argument(1), n, 0), relative(call.Argument(2), n, n)
+		if over(float64(end - start)) {
+			tooBig("fill")
+		}
+		for i := start; i < end; i++ {
+			if err := o.Set(strconv.FormatInt(i, 10), value); err != nil {
+				panic(err)
+			}
+		}
+		return o
+	})
+	joining := map[*goja.Object]bool{} // arrays being joined, so a cycle gives ""
+	_ = arr.Set("join", func(call goja.FunctionCall) goja.Value {
+		o := call.This.ToObject(vm)
+		if joining[o] {
+			return vm.ToValue("")
+		}
+		n := length(o)
+		sep := ","
+		if s := call.Argument(0); !goja.IsUndefined(s) {
+			sep = s.String()
+		}
+		if over(float64(n)) || (n > 0 && over(float64(n-1)*float64(len(sep)))) {
+			tooBig("join")
+		}
+		joining[o] = true
+		defer delete(joining, o)
+		var b strings.Builder
+		for i := int64(0); i < n; i++ {
+			if i > 0 {
+				b.WriteString(sep)
+			}
+			if v := o.Get(strconv.FormatInt(i, 10)); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
+				b.WriteString(v.String())
+			}
+			if over(float64(b.Len())) {
+				tooBig("join")
+			}
+		}
+		return vm.ToValue(b.String())
 	})
 }
 

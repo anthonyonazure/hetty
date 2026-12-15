@@ -33,10 +33,6 @@ type Config struct {
 	ScanService *scan.Service
 	// Logger is used for extension logging and load diagnostics.
 	Logger log.Logger
-	// HTTPClient is used by hetty.send(). Defaults to a client that applies
-	// the send rules below to redirects and refuses Hetty's own address.
-	HTTPClient *http.Client
-
 	// Store backs hetty.store (persistence). May be nil to disable it.
 	Store *Store
 	// History backs hetty.history(). May be nil.
@@ -85,15 +81,14 @@ type Engine struct {
 // NewEngine returns a new, empty Engine. Call LoadAll to load extensions.
 func NewEngine(cfg Config) *Engine {
 	e := &Engine{
-		dir:        cfg.Dir,
-		scan:       cfg.ScanService,
-		logger:     cfg.Logger,
-		httpClient: cfg.HTTPClient,
-		store:      cfg.Store,
-		history:    cfg.History,
-		sitemap:    cfg.Sitemap,
-		collab:     cfg.Collab,
-		intruder:   cfg.Intruder,
+		dir:      cfg.Dir,
+		scan:     cfg.ScanService,
+		logger:   cfg.Logger,
+		store:    cfg.Store,
+		history:  cfg.History,
+		sitemap:  cfg.Sitemap,
+		collab:   cfg.Collab,
+		intruder: cfg.Intruder,
 	}
 
 	if e.logger == nil {
@@ -107,9 +102,8 @@ func NewEngine(cfg Config) *Engine {
 	}
 	e.policy = policy
 
-	if e.httpClient == nil {
-		e.httpClient = newSendClient(policy)
-	}
+	// Always the checked client: hetty.send's rules are not configurable away.
+	e.httpClient = newSendClient(policy)
 
 	return e
 }
@@ -252,13 +246,21 @@ func (e *Engine) load(path string) (*Extension, error) {
 
 	installHostAPI(e, ext)
 
+	ext.mu.Lock()
 	err = ext.guard(loadTimeout, func(context.Context) error {
 		_, err := ext.vm.RunScript(filepath.Base(path), string(src))
 		return err
 	})
+	ext.mu.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("eval: %w", err)
 	}
+
+	// Only a fully loaded extension is handed to callers outside this engine.
+	for _, publish := range ext.publish {
+		publish()
+	}
+	ext.publish = nil
 
 	return ext, nil
 }

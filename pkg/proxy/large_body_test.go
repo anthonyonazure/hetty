@@ -434,3 +434,42 @@ func TestProtocolSwitchPassesThrough(t *testing.T) {
 		t.Fatalf("the switched connection did not carry data: %q, %v", echo, err)
 	}
 }
+
+// The proxy does not connect back to Hetty's own port on this machine, under
+// any name: that would make a request from another machine look local to the
+// admin interface. Other ports are proxied as usual.
+func TestProxyRefusesHettysOwnAddress(t *testing.T) {
+	var selfHits, otherHits int32
+	self := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { atomic.AddInt32(&selfHits, 1) }))
+	defer self.Close()
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { atomic.AddInt32(&otherHits, 1) }))
+	defer other.Close()
+
+	dir := t.TempDir()
+	cert, key, err := LoadOrCreateCA(filepath.Join(dir, "key.pem"), filepath.Join(dir, "cert.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewProxy(Config{CACert: cert, CAKey: key, Logger: log.NewNopLogger(), SelfAddr: strings.TrimPrefix(self.URL, "http://")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := proxiedClient(t, p)
+	for _, target := range []string{self.URL + "/api/", strings.Replace(self.URL, "127.0.0.1", "localhost", 1) + "/api/"} {
+		res, err := client.Get(target)
+		if err == nil {
+			_ = res.Body.Close()
+			if res.StatusCode == http.StatusOK {
+				t.Errorf("the proxy forwarded %s to Hetty's own address", target)
+			}
+		}
+	}
+	if n := atomic.LoadInt32(&selfHits); n != 0 {
+		t.Fatalf("Hetty's own address was reached through the proxy %d time(s)", n)
+	}
+	res, err := client.Get(other.URL + "/")
+	if err != nil || res.StatusCode != http.StatusOK || atomic.LoadInt32(&otherHits) != 1 {
+		t.Fatalf("another local port was not proxied: %v %v", res, err)
+	}
+	_ = res.Body.Close()
+}

@@ -471,6 +471,7 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 		CAKey:         caKey,
 		Logger:        cmd.config.logger.Named("proxy").Sugar(),
 		UpstreamProxy: upstreamURL,
+		SelfAddr:      cmd.addr,
 	})
 	if err != nil {
 		cmd.config.logger.Fatal("Failed to create new proxy.", zap.Error(err))

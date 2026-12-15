@@ -1,6 +1,7 @@
 package ext
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"os"
@@ -143,6 +144,58 @@ func TestStoppedHookChangesNothing(t *testing.T) {
 	if x.runRequestHooks(rt) || rt.Method != http.MethodGet {
 		t.Fatalf("a stopped hook changed the request (method %q)", rt.Method)
 	}
+
+	// Reading the changes back can run the script too; one that fails part
+	// way through the read leaves the request (shared with later extensions)
+	// untouched.
+	y := mustLoad(t, e, `hetty.on("request", function (req) {
+  req.method = "DELETE";
+  Object.defineProperty(req, "body", {get: function () { throw new Error("no body for you"); }});
+});`)
+	rt = testRequest("http://127.0.0.1/")
+	if y.runRequestHooks(rt) || rt.Method != http.MethodGet {
+		t.Fatalf("a hook whose read-back failed changed the request (method %q)", rt.Method)
+	}
+}
+
+// An interrupt that lands after a call has finished does not leak into the
+// next call.
+func TestLateInterruptDoesNotLeak(t *testing.T) {
+	e, _ := newTestEngine(t, Config{})
+	x := mustLoad(t, e, `var runs = 0; hetty.on("request", function () { runs++; });`)
+	x.mu.Lock()
+	_ = x.guard(callTimeout, func(context.Context) error {
+		x.vm.Interrupt("late") // as if the watchdog fired just as the call ended
+		return nil
+	})
+	x.mu.Unlock()
+	if !x.runRequestHooks(testRequest("http://127.0.0.1/")) {
+		t.Fatal("the next call failed: a stale interrupt leaked into it")
+	}
+	x.mu.Lock()
+	runs := x.vm.Get("runs").ToInteger()
+	x.mu.Unlock()
+	if runs != 1 {
+		t.Fatalf("the hook ran %d times, want 1", runs)
+	}
+}
+
+// Error text cannot run the script after the call has ended: it is made while
+// the limits still apply.
+func TestErrorTextIsMadeUnderTheLimits(t *testing.T) {
+	withCallLimits(t, 100*time.Millisecond, time.Second)
+	e, _ := newTestEngine(t, Config{})
+	x := mustLoad(t, e, `hetty.registerAction({id: "a", name: "a", run: function () {
+  throw {toString: function () { `+loop+` }};
+}});`)
+	var err error
+	within(t, "an action whose error text loops", 2*time.Second, func() {
+		_, err = x.runAction(x.actions[0], ActionRequest{URL: "http://127.0.0.1/"})
+	})
+	if err == nil {
+		t.Fatal("the action reported success")
+	}
+	within(t, "formatting the returned error", 100*time.Millisecond, func() { _ = err.Error() })
 }
 
 // Endless recursion stops at the call depth limit, at once.
@@ -164,11 +217,11 @@ hetty.on("request", function () { f(0); });`)
 // the test does not have to allocate.
 func TestHeapGrowthStopsTheExtension(t *testing.T) {
 	withCallLimits(t, 10*time.Second, 10*time.Second)
-	var reads int64
+	var reads, armed int64
 	saved := heapBytes
 	heapBytes = func() uint64 {
-		if atomic.AddInt64(&reads, 1) == 1 {
-			return 1 << 30 // when the call starts
+		if atomic.LoadInt64(&armed) == 0 || atomic.AddInt64(&reads, 1) == 1 {
+			return 1 << 30 // before arming, and when the call starts
 		}
 		return 1<<30 + heapBudget + 1
 	}
@@ -176,7 +229,7 @@ func TestHeapGrowthStopsTheExtension(t *testing.T) {
 
 	e, _ := newTestEngine(t, Config{})
 	x := mustLoad(t, e, `hetty.on("request", function () { var a = []; while (true) { a.push({}); } });`)
-	atomic.StoreInt64(&reads, 0)
+	atomic.StoreInt64(&armed, 1) // only the hook below sees the growth
 	within(t, "a growing hook", 2*time.Second, func() { x.runRequestHooks(testRequest("http://127.0.0.1/")) })
 	if x.info().Stopped != "memory" {
 		t.Fatalf("the extension was not stopped for memory (stopped=%q)", x.info().Stopped)
@@ -200,19 +253,40 @@ hetty.on("request", function () {
   attempt("padEnd", function () { "".padEnd(2e6, "x"); });
   attempt("fill", function () { new Array(2e6).fill(0); });
   attempt("join", function () { new Array(2e6).join("xx"); });
-  attempt("small", function () { if ("ab".repeat(3) !== "ababab" || [1,2].join("-") !== "1-2" || "7".padStart(3, "0") !== "007") throw "wrong"; });
+  // join counts what the items really hold, not just how many there are.
+  attempt("joinItems", function () { ["x".repeat(600000), "y".repeat(600000)].join(""); });
+  attempt("small", function () {
+    if ("ab".repeat(3) !== "ababab" || [1, 2].join("-") !== "1-2" || [1, , null, 3].join() !== "1,,,3" ||
+        "7".padStart(3, "0") !== "007" || "7".padEnd(3) !== "7  " || [0, 0, 0].fill(5, 1).join("") !== "055") throw "wrong";
+    var cyclic = [1]; cyclic.push(cyclic); if (cyclic.join("-") !== "1-") throw "cycle";
+  });
+  // A value that changes between reads is read once: checked and used alike.
+  var calls = 0;
+  var shifty = {toString: function () { calls++; return calls === 1 ? "a" : "aaaa"; }};
+  var r = String.prototype.repeat.call(shifty, 1e6);
+  results.shiftyLength = r.length;
+  var lengthReads = 0;
+  var arrayLike = {get length() { lengthReads++; return lengthReads === 1 ? 10 : 2e6; }};
+  Array.prototype.fill.call(arrayLike, 0);
+  results.filledFar = arrayLike[1999999] === 0;
 });`)
 	within(t, "one-step built-ins", 2*time.Second, func() { x.runRequestHooks(testRequest("http://127.0.0.1/")) })
 	x.mu.Lock()
 	results := x.vm.Get("results").Export().(map[string]interface{})
 	x.mu.Unlock()
-	for _, name := range []string{"repeat", "padStart", "padEnd", "fill", "join"} {
+	for _, name := range []string{"repeat", "padStart", "padEnd", "fill", "join", "joinItems"} {
 		if r, _ := results[name].(string); !strings.Contains(r, "size limit") {
 			t.Errorf("%s: %q, want a size limit error", name, r)
 		}
 	}
 	if results["small"] != "built" {
 		t.Errorf("ordinary use of the built-ins failed: %v", results["small"])
+	}
+	if n, _ := results["shiftyLength"].(int64); n != 1e6 {
+		t.Errorf("repeat checked one value and used another: result length %v, want 1000000", results["shiftyLength"])
+	}
+	if results["filledFar"] == true {
+		t.Error("fill checked one length and used another")
 	}
 }
 
@@ -237,5 +311,23 @@ hetty.store.set("k1", "replaced");`)
 	}
 	if v, _ := e.store.Get("test", "k1"); v != "replaced" {
 		t.Fatalf("replacing a value within the limits failed: %q", v)
+	}
+}
+
+// Payload functions are handed to Intruder only once loading has succeeded:
+// one from an extension that failed to load is never callable.
+func TestPayloadFunctionsArePublishedAfterLoading(t *testing.T) {
+	e, in := newTestEngine(t, Config{})
+	if _, err := loadSource(t, e, `hetty.registerPayloadProcessor({id: "p", process: function (s) { return s; }});
+hetty.registerPayloadGenerator({id: "g", generate: function () { return []; }});
+throw new Error("broken extension");`); err == nil {
+		t.Fatal("the broken extension loaded")
+	}
+	if len(in.processors) != 0 || len(in.generators) != 0 {
+		t.Fatalf("a failed load published %d processor(s) and %d generator(s)", len(in.processors), len(in.generators))
+	}
+	mustLoad(t, e, `hetty.registerPayloadProcessor({id: "p", process: function (s) { return s + "!"; }});`)
+	if got, err := in.processors["ext:test:p"]("hi"); err != nil || got != "hi!" {
+		t.Fatalf("a loaded processor: %q, %v", got, err)
 	}
 }
