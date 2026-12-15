@@ -1,9 +1,12 @@
 package ext
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -41,6 +44,28 @@ type Extension struct {
 	// curReq is the request being processed during a hook, attached to issues
 	// raised via hetty.raiseIssue().
 	curReq *scan.RequestTemplate
+
+	// callCtx is the running call's context (see guard), which hetty.send
+	// uses and which carries the host it may reach.
+	callCtx context.Context
+	// stopped names the limit the extension went over; it then does nothing
+	// until extensions are reloaded.
+	stopped string
+}
+
+// isInterrupted reports whether err is a call stopped by a limit.
+func isInterrupted(err error) bool {
+	var ie *goja.InterruptedError
+	return errors.As(err, &ie)
+}
+
+// parseTarget parses the URL of a request handed to an extension.
+func parseTarget(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil
+	}
+	return u
 }
 
 // extAction is a send-to/context action registered via hetty.registerAction.
@@ -51,7 +76,10 @@ type extAction struct {
 }
 
 func (ext *Extension) info() Info {
+	ext.mu.Lock()
+	defer ext.mu.Unlock()
 	return Info{
+		Stopped:       ext.stopped,
 		Name:          ext.name,
 		Version:       ext.version,
 		Description:   ext.description,
@@ -74,7 +102,7 @@ func installHostAPI(e *Engine, ext *Extension) {
 		for _, a := range call.Arguments {
 			parts = append(parts, a.String())
 		}
-		e.logger.Infow(fmt.Sprintf("[ext:%s] %s", ext.name, strings.Join(parts, " ")))
+		e.logger.Infow(fmt.Sprintf("[ext:%s] %s", ext.name, clipString(strings.Join(parts, " "), maxLogLine)))
 
 		return goja.Undefined()
 	}
@@ -163,7 +191,10 @@ func installHostAPI(e *Engine, ext *Extension) {
 			return goja.Null()
 		})
 		_ = store.Set("set", func(call goja.FunctionCall) goja.Value {
-			e.store.Set(ns, call.Argument(0).String(), call.Argument(1).String())
+			key, value := call.Argument(0).String(), call.Argument(1).String()
+			if err := e.store.SetLimited(ns, key, value, maxStoreKeys, maxStoreBytes); err != nil {
+				panic(vm.NewTypeError("hetty.store.set: " + err.Error()))
+			}
 			return goja.Undefined()
 		})
 		_ = store.Set("delete", func(call goja.FunctionCall) goja.Value {
@@ -185,6 +216,9 @@ func installHostAPI(e *Engine, ext *Extension) {
 		if o := optObject(vm, call.Argument(0)); o != nil {
 			if n := o.Get("limit"); n != nil && !goja.IsUndefined(n) {
 				limit = int(n.ToInteger())
+			}
+			if limit <= 0 || limit > maxHistory {
+				limit = maxHistory
 			}
 			host = getString(o, "host")
 			method = getString(o, "method")
@@ -266,9 +300,18 @@ func (ext *Extension) hostSend(call goja.FunctionCall) goja.Value {
 
 	body := mapStr(arg, "body", "")
 
-	httpReq, err := http.NewRequest(method, rawURL, strings.NewReader(body))
+	// The running call's context ends the request when the call's time is up,
+	// and names the host of the request being handled, which may be reached.
+	ctx := ext.callCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, method, rawURL, strings.NewReader(body))
 	if err != nil {
 		panic(vm.ToValue("hetty.send: " + err.Error()))
+	}
+	if err := ext.engine.policy.check(httpReq); err != nil {
+		panic(vm.NewTypeError("hetty.send: " + err.Error()))
 	}
 
 	if hs, ok := arg["headers"].(map[string]interface{}); ok {
@@ -310,15 +353,27 @@ func (ext *Extension) runRequestHooks(rt *scan.RequestTemplate) (changed bool) {
 	ext.curReq = rt
 	defer func() { ext.curReq = nil }()
 
-	obj := ext.requestObject(rt)
-
-	for _, fn := range ext.reqHooks {
-		if _, err := fn(goja.Undefined(), obj); err != nil {
+	err := ext.guard(callTimeout, func(ctx context.Context) error {
+		ext.callCtx = withSendTarget(ctx, rt.URL)
+		obj := ext.requestObject(rt)
+		for _, fn := range ext.reqHooks {
+			if _, err := fn(goja.Undefined(), obj); err != nil {
+				if isInterrupted(err) {
+					return err
+				}
+				ext.engine.logger.Errorw("Extension request hook error.", "ext", ext.name, "error", err)
+			}
+		}
+		// Only hooks that finished have their changes applied.
+		ext.readRequestObject(obj, rt)
+		return nil
+	})
+	if err != nil {
+		if ext.stopped == "" {
 			ext.engine.logger.Errorw("Extension request hook error.", "ext", ext.name, "error", err)
 		}
+		return false
 	}
-
-	ext.readRequestObject(obj, rt)
 
 	return true
 }
@@ -336,20 +391,32 @@ func (ext *Extension) runResponseHooks(reqTmpl *scan.RequestTemplate, sr *scan.R
 	ext.curReq = reqTmpl
 	defer func() { ext.curReq = nil }()
 
-	resObj := ext.responseObject(sr)
-
-	var reqObj goja.Value = goja.Undefined()
-	if reqTmpl != nil {
-		reqObj = ext.requestObject(reqTmpl)
-	}
-
-	for _, fn := range ext.resHooks {
-		if _, err := fn(goja.Undefined(), resObj, reqObj); err != nil {
+	err := ext.guard(callTimeout, func(ctx context.Context) error {
+		var reqObj goja.Value = goja.Undefined()
+		if reqTmpl != nil {
+			ctx = withSendTarget(ctx, reqTmpl.URL)
+			reqObj = ext.requestObject(reqTmpl)
+		}
+		ext.callCtx = ctx
+		resObj := ext.responseObject(sr)
+		for _, fn := range ext.resHooks {
+			if _, err := fn(goja.Undefined(), resObj, reqObj); err != nil {
+				if isInterrupted(err) {
+					return err
+				}
+				ext.engine.logger.Errorw("Extension response hook error.", "ext", ext.name, "error", err)
+			}
+		}
+		// Only hooks that finished have their changes applied.
+		ext.readResponseObject(resObj, sr)
+		return nil
+	})
+	if err != nil {
+		if ext.stopped == "" {
 			ext.engine.logger.Errorw("Extension response hook error.", "ext", ext.name, "error", err)
 		}
+		return false
 	}
-
-	ext.readResponseObject(resObj, sr)
 
 	return true
 }
@@ -528,11 +595,16 @@ func (ext *Extension) registerPayloadProcessor(e *Engine, call goja.FunctionCall
 	e.intruder.RegisterProcessor(fullID, func(payload string) (string, error) {
 		ext.mu.Lock()
 		defer ext.mu.Unlock()
-		ret, err := fn(goja.Undefined(), vm.ToValue(payload))
-		if err != nil {
-			return "", err
-		}
-		return ret.String(), nil
+		var out string
+		err := ext.guard(callTimeout, func(context.Context) error {
+			ret, err := fn(goja.Undefined(), vm.ToValue(payload))
+			if err != nil {
+				return err
+			}
+			out = ret.String()
+			return nil
+		})
+		return out, err
 	})
 }
 
@@ -554,11 +626,16 @@ func (ext *Extension) registerPayloadGenerator(e *Engine, call goja.FunctionCall
 	e.intruder.RegisterGenerator(fullID, func() ([]string, error) {
 		ext.mu.Lock()
 		defer ext.mu.Unlock()
-		ret, err := fn(goja.Undefined())
-		if err != nil {
-			return nil, err
-		}
-		return exportStringSlice(ret), nil
+		var out []string
+		err := ext.guard(callTimeout, func(context.Context) error {
+			ret, err := fn(goja.Undefined())
+			if err != nil {
+				return err
+			}
+			out = exportStringSlice(ret)
+			return nil
+		})
+		return out, err
 	})
 }
 
@@ -572,23 +649,30 @@ func (ext *Extension) runAction(a extAction, req ActionRequest) (res ActionResul
 		}
 	}()
 
-	vm := ext.vm
-	obj := vm.NewObject()
-	_ = obj.Set("method", req.Method)
-	_ = obj.Set("url", req.URL)
-	_ = obj.Set("body", req.Body)
-	h := vm.NewObject()
-	for k, v := range req.Headers {
-		_ = h.Set(k, v)
-	}
-	_ = obj.Set("headers", h)
+	err = ext.guard(callTimeout, func(ctx context.Context) error {
+		ext.callCtx = withSendTarget(ctx, parseTarget(req.URL))
+		vm := ext.vm
+		obj := vm.NewObject()
+		_ = obj.Set("method", req.Method)
+		_ = obj.Set("url", req.URL)
+		_ = obj.Set("body", req.Body)
+		h := vm.NewObject()
+		for k, v := range req.Headers {
+			_ = h.Set(k, v)
+		}
+		_ = obj.Set("headers", h)
 
-	ret, e2 := a.fn(goja.Undefined(), obj)
-	if e2 != nil {
-		return ActionResult{}, e2
-	}
-	if ret != nil && !goja.IsUndefined(ret) && !goja.IsNull(ret) {
-		res.Output = ret.String()
+		ret, e2 := a.fn(goja.Undefined(), obj)
+		if e2 != nil {
+			return e2
+		}
+		if ret != nil && !goja.IsUndefined(ret) && !goja.IsNull(ret) {
+			res.Output = ret.String()
+		}
+		return nil
+	})
+	if err != nil {
+		return ActionResult{}, err
 	}
 	return res, nil
 }
@@ -615,7 +699,11 @@ func (c *jsActiveCheck) Run(sc *scan.ScanContext) []scan.Finding {
 			continue
 		}
 
-		f := c.callDetect(c.detect, payload, res, sc.Baseline)
+		var target *url.URL
+		if sc.Base != nil {
+			target = sc.Base.URL
+		}
+		f := c.callDetect(c.detect, target, payload, res, sc.Baseline)
 		if f == nil {
 			continue
 		}
@@ -639,7 +727,7 @@ func (c *jsActiveCheck) Run(sc *scan.ScanContext) []scan.Finding {
 	return findings
 }
 
-func (c *jsActiveCheck) callDetect(detect goja.Callable, payload string, res, baseline *scan.Response) (f *scan.Finding) {
+func (c *jsActiveCheck) callDetect(detect goja.Callable, target *url.URL, payload string, res, baseline *scan.Response) (f *scan.Finding) {
 	ext := c.ext
 	ext.mu.Lock()
 	defer ext.mu.Unlock()
@@ -651,18 +739,26 @@ func (c *jsActiveCheck) callDetect(detect goja.Callable, payload string, res, ba
 		}
 	}()
 
-	ret, err := detect(
-		goja.Undefined(),
-		ext.vm.ToValue(payload),
-		ext.responseObject(res),
-		ext.responseObject(baseline),
-	)
+	err := ext.guard(callTimeout, func(ctx context.Context) error {
+		ext.callCtx = withSendTarget(ctx, target)
+		ret, err := detect(
+			goja.Undefined(),
+			ext.vm.ToValue(payload),
+			ext.responseObject(res),
+			ext.responseObject(baseline),
+		)
+		if err != nil {
+			return err
+		}
+		f = issueFromJS(ext.vm, ret)
+		return nil
+	})
 	if err != nil {
 		ext.engine.logger.Errorw("Extension active check error.", "check", c.id, "error", err)
 		return nil
 	}
 
-	return issueFromJS(ext.vm, ret)
+	return f
 }
 
 type jsPassiveCheck struct {
@@ -687,18 +783,27 @@ func (c *jsPassiveCheck) Check(req *scan.RequestTemplate, res *scan.Response) (f
 		}
 	}()
 
-	var reqVal goja.Value = goja.Undefined()
-	if req != nil {
-		reqVal = ext.requestObject(req)
-	}
-
-	ret, err := c.run(goja.Undefined(), reqVal, ext.responseObject(res))
+	var got []scan.Finding
+	err := ext.guard(callTimeout, func(ctx context.Context) error {
+		var reqVal goja.Value = goja.Undefined()
+		if req != nil {
+			ctx = withSendTarget(ctx, req.URL)
+			reqVal = ext.requestObject(req)
+		}
+		ext.callCtx = ctx
+		ret, err := c.run(goja.Undefined(), reqVal, ext.responseObject(res))
+		if err != nil {
+			return err
+		}
+		got = findingsFromJS(ext.vm, ret)
+		return nil
+	})
 	if err != nil {
 		ext.engine.logger.Errorw("Extension passive check error.", "check", c.id, "error", err)
 		return nil
 	}
 
-	for _, f := range findingsFromJS(ext.vm, ret) {
+	for _, f := range got {
 		if f.Name == "" {
 			f.Name = c.name
 		}

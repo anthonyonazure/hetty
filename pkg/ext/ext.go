@@ -33,7 +33,8 @@ type Config struct {
 	ScanService *scan.Service
 	// Logger is used for extension logging and load diagnostics.
 	Logger log.Logger
-	// HTTPClient is used by hetty.send(). Defaults to http.DefaultClient.
+	// HTTPClient is used by hetty.send(). Defaults to a client that applies
+	// the send rules below to redirects and refuses Hetty's own address.
 	HTTPClient *http.Client
 
 	// Store backs hetty.store (persistence). May be nil to disable it.
@@ -46,6 +47,21 @@ type Config struct {
 	Collab CollabProvider
 	// Intruder backs hetty.registerPayloadGenerator/Processor. May be nil.
 	Intruder PayloadRegistry
+
+	// Where hetty.send may go, besides the host of the request an extension
+	// is handling (see send.go). AllowedHosts are host names or
+	// "*.example.com" patterns; InScope reports whether the project scope
+	// covers a request (may be nil); HettyAddr is Hetty's own listening
+	// address, which is never reachable.
+	AllowedHosts []string
+	InScope      func(*http.Request) bool
+	HettyAddr    string
+}
+
+// CheckAllowedHosts validates an --ext-allowed-hosts list.
+func CheckAllowedHosts(hosts []string) error {
+	_, err := newSendPolicy(Config{AllowedHosts: hosts})
+	return err
 }
 
 // Engine loads and manages JavaScript extensions.
@@ -54,6 +70,7 @@ type Engine struct {
 	scan       *scan.Service
 	logger     log.Logger
 	httpClient *http.Client
+	policy     *sendPolicy
 
 	store    *Store
 	history  HistoryProvider
@@ -83,8 +100,15 @@ func NewEngine(cfg Config) *Engine {
 		e.logger = log.NewNopLogger()
 	}
 
+	policy, err := newSendPolicy(cfg)
+	if err != nil {
+		e.logger.Errorw("Ignoring the extension allowed hosts.", "error", err)
+		policy, _ = newSendPolicy(Config{InScope: cfg.InScope, HettyAddr: cfg.HettyAddr})
+	}
+	e.policy = policy
+
 	if e.httpClient == nil {
-		e.httpClient = http.DefaultClient
+		e.httpClient = newSendClient(policy)
 	}
 
 	return e
@@ -131,6 +155,9 @@ type Info struct {
 	ActiveChecks  int    `json:"activeChecks"`
 	PassiveChecks int    `json:"passiveChecks"`
 	Error         string `json:"error,omitempty"`
+	// Stopped names the limit ("time" or "memory") the extension went over,
+	// after which it does nothing until extensions are reloaded.
+	Stopped string `json:"stopped,omitempty"`
 }
 
 // LoadAll loads (or reloads) every `*.js` file in the configured directory. It
@@ -220,10 +247,16 @@ func (e *Engine) load(path string) (*Extension, error) {
 	}
 
 	ext.vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
+	ext.vm.SetMaxCallStackSize(maxCallDepth)
+	limitBuiltins(ext.vm)
 
 	installHostAPI(e, ext)
 
-	if _, err := ext.vm.RunScript(filepath.Base(path), string(src)); err != nil {
+	err = ext.guard(loadTimeout, func(context.Context) error {
+		_, err := ext.vm.RunScript(filepath.Base(path), string(src))
+		return err
+	})
+	if err != nil {
 		return nil, fmt.Errorf("eval: %w", err)
 	}
 

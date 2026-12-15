@@ -115,6 +115,7 @@ type HettyCommand struct {
 	authToken   string
 	allowedOrigins string
 	insecureNoAuth bool
+	extAllowed     string
 }
 
 func NewHettyCommand() (*ffcli.Command, *Config) {
@@ -147,6 +148,9 @@ func NewHettyCommand() (*ffcli.Command, *Config) {
 	fs.BoolVar(&cmd.insecureNoAuth, "insecure-no-auth", false,
 		"Allow listening on a non-loopback address without --auth-token. Anyone who can reach the port can then drive Hetty.")
 	fs.StringVar(&cmd.authToken, "auth-token", "", "Require this token (HTTP Basic password, Bearer, or X-Hetty-Token) for the admin UI + API. Recommended when binding to a non-localhost address.")
+	fs.StringVar(&cmd.extAllowed, "ext-allowed-hosts", "",
+		"Comma-separated hosts (example.com, *.example.com) extensions may send requests to, besides the host of the request "+
+			"they are handling and hosts in the project scope.")
 
 	cmd.config.RegisterFlags(fs)
 
@@ -413,6 +417,10 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 	if err != nil {
 		cmd.config.logger.Fatal("Failed to parse extensions dir.", zap.Error(err))
 	}
+	extAllowed := splitList(cmd.extAllowed)
+	if err := ext.CheckAllowedHosts(extAllowed); err != nil {
+		mainLogger.Fatal("Invalid --ext-allowed-hosts.", zap.Error(err))
+	}
 	extEngine := ext.NewEngine(ext.Config{
 		Dir:         extDir,
 		ScanService: scanService,
@@ -422,6 +430,13 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 		Sitemap:     &sitemapAdapter{store: sitemapStore},
 		Collab:      &collabAdapter{srv: collabServer},
 		Intruder:    intruderEngine,
+		// Where hetty.send may go: the host of the request being handled,
+		// these hosts, and the project scope; never Hetty itself.
+		AllowedHosts: extAllowed,
+		InScope: func(r *http.Request) bool {
+			return len(scope.Rules()) > 0 && scope.Match(r, nil)
+		},
+		HettyAddr: cmd.addr,
 	})
 	if _, err := extEngine.LoadAll(); err != nil {
 		mainLogger.Warn("Failed to load extensions.", zap.Error(err))

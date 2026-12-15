@@ -2,6 +2,7 @@ package ext
 
 import (
 	"encoding/json"
+	"fmt"
 	"sort"
 	"sync"
 )
@@ -43,6 +44,34 @@ func (s *Store) Set(ns, key, value string) {
 		s.data[ns] = m
 	}
 	m[key] = value
+}
+
+// SetLimited stores value under key in namespace ns unless that would take
+// the namespace over maxKeys keys or maxBytes bytes of keys and values.
+func (s *Store) SetLimited(ns, key, value string, maxKeys, maxBytes int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.data[ns]
+	if m == nil {
+		m = map[string]string{}
+		s.data[ns] = m
+	}
+	old, exists := m[key]
+	if !exists && len(m) >= maxKeys {
+		return fmt.Errorf("the store is full (%d keys)", maxKeys)
+	}
+	size := 0
+	for k, v := range m {
+		size += len(k) + len(v)
+	}
+	if exists {
+		size -= len(key) + len(old)
+	}
+	if size+len(key)+len(value) > maxBytes {
+		return fmt.Errorf("the store would go over %d bytes", maxBytes)
+	}
+	m[key] = value
+	return nil
 }
 
 // Delete removes key from namespace ns.
