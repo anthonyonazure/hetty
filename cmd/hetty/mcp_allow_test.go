@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+// No test may query the public certificate log, even when a check it relies on
+// is broken: recon_subdomains goes to a closed local port instead.
+func init() { mcpCTLogURL = "http://127.0.0.1:9" }
+
 // offlineTools are the only tools allowed to omit a target argument.
 var offlineTools = map[string]bool{"decode": true}
 
@@ -55,6 +59,10 @@ func callJSON(t *testing.T, srv interface {
 // over the registered tools means a new tool cannot skip the check.
 func TestMCPToolsRefuseTargetsOutsideTheList(t *testing.T) {
 	target, hits := countingServer(t)
+	// A certificate log lookup is counted as a hit too.
+	saved := mcpCTLogURL
+	mcpCTLogURL = target.URL
+	defer func() { mcpCTLogURL = saved }()
 	for _, spec := range []string{"", "allowed.example", "*.allowed.example,10.9.8.0/24"} {
 		srv := buildMCPServer(mustAllow(t, spec))
 		for _, tool := range srv.Tools() {
@@ -65,7 +73,7 @@ func TestMCPToolsRefuseTargetsOutsideTheList(t *testing.T) {
 				continue
 			}
 			text, isErr := callJSON(t, srv, tool.Name, map[string]interface{}{tool.TargetArg: targetFor(tool.TargetArg, target)})
-			if !isErr || !strings.Contains(text, "refused") {
+			if !isErr || !strings.HasPrefix(text, "refused: ") {
 				t.Errorf("list %q: %s was not refused: %s", spec, tool.Name, text)
 			}
 		}
@@ -93,11 +101,9 @@ func TestMCPToolsReachAllowedTargets(t *testing.T) {
 
 // No tool follows a redirect off the list. Every network tool is pointed at an
 // allowed server that redirects everything to a host off the list; looping
-// over the registered tools covers tools added later too.
-//
-// recon_subdomains is the one exception: given an allowed domain it queries a
-// public certificate log, which a test must not do. Its HTTP client is the
-// one fingerprint uses, so fingerprint covers it.
+// over the registered tools covers tools added later too. (recon_subdomains
+// queries the certificate log, a closed local port in tests; its HTTP client
+// is the one fingerprint uses.)
 func TestMCPRedirectsStayOnTheList(t *testing.T) {
 	elsewhere, hits := countingServer(t)
 	offList := strings.Replace(elsewhere.URL, "127.0.0.1", "localhost", 1)
@@ -111,7 +117,7 @@ func TestMCPRedirectsStayOnTheList(t *testing.T) {
 	srv := buildMCPServer(mustAllow(t, "127.0.0.1"))
 	tested := 0
 	for _, tool := range srv.Tools() {
-		if tool.TargetArg == "" || tool.Name == "recon_subdomains" {
+		if tool.TargetArg == "" {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -120,7 +126,7 @@ func TestMCPRedirectsStayOnTheList(t *testing.T) {
 		cancel()
 		tested++
 	}
-	if tested < 7 || atomic.LoadInt32(&bounced) == 0 {
+	if tested < 8 || atomic.LoadInt32(&bounced) == 0 {
 		t.Fatalf("only %d tools reached the allowed server (%d requests), so the check proved nothing", tested, bounced)
 	}
 	if n := atomic.LoadInt32(hits); n != 0 {

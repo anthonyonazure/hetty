@@ -52,6 +52,12 @@ func (e *Engine) SetCheckRedirect(fn func(req *http.Request, via []*http.Request
 	e.httpClient.CheckRedirect = fn
 }
 
+// SetCTLogURL changes the Certificate Transparency search service queried for
+// subdomains (https://crt.sh by default), for tests and private mirrors.
+func (e *Engine) SetCTLogURL(base string) {
+	e.crtshBase = strings.TrimRight(base, "/")
+}
+
 // New returns a recon engine.
 func New() *Engine {
 	return &Engine{

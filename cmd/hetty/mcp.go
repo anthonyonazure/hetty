@@ -60,6 +60,10 @@ func toJSON(v interface{}) (string, error) {
 	return string(b), err
 }
 
+// mcpCTLogURL, when set, replaces crt.sh for recon_subdomains. Tests point it
+// at a closed local port, so no test can query the public service.
+var mcpCTLogURL string
+
 func execMCP(ctx context.Context, allow *targetAllowList) error {
 	srv := buildMCPServer(allow)
 	fmt.Fprintf(os.Stderr, "hetty MCP server ready on stdio. %s\n", allow.Summary())
@@ -80,6 +84,9 @@ func buildMCPServer(allow *targetAllowList) *mcp.Server {
 	smuggleProbe := smuggle.Probe
 	reconEngine := recon.New()
 	reconEngine.SetCheckRedirect(allow.CheckRedirect)
+	if mcpCTLogURL != "" {
+		reconEngine.SetCTLogURL(mcpCTLogURL)
+	}
 	tmplEngine := template.New()
 	tmpls := template.Builtins()
 
