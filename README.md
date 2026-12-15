@@ -446,11 +446,14 @@ Hetty also keeps its own outbound connections honest:
   run msfrpcd on this machine without SSL (`-S`) and use
   `http://127.0.0.1:55553/api/`, which never leaves the machine.
   `--msf-insecure` skips the check, and Hetty warns when that sends the
-  password to another machine.
+  password to another machine. Redirects from the RPC server are not followed.
 - Extensions send requests (`hetty.send`) only to the host of the request
   they are handling, hosts in the project scope, and hosts you list with
   `--ext-allowed-hosts`. Redirects are checked the same way, and Hetty's own
-  address is never reachable from an extension.
+  address is never reachable from an extension. These requests go out
+  directly, not through an `HTTP_PROXY` setting.
+- The proxy never connects back to Hetty's own port on this machine. Open the
+  interface directly (`http://localhost:8080`) rather than through the proxy.
 - Reports and snapshots saved to a local folder stay inside that folder.
 
 The proxy port itself has no login, by design: anyone who can reach it can send
@@ -517,7 +520,9 @@ Read these before you rely on the fork.
   32 MB of text, 32 path levels deep, with at most 50 values per list
   (parameters, methods, statuses). Past a limit, new entries are not recorded
   and the API marks the map as truncated; what is already there keeps
-  counting. Use project scope to keep it to the hosts you care about.
+  counting. Use project scope to keep it to the hosts you care about. A saved
+  site map over about 64 MB (possible only from before this limit) is not
+  loaded; Hetty starts with an empty map instead.
 - **The Dashboard and asset graph do not see proxy or scanner results.** They
   are filled by recon tools, sweeps, monitors and workflows, so after a manual
   testing session the dashboard stays empty.
