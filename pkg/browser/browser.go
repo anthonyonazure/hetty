@@ -123,7 +123,11 @@ func (c *Crawler) Crawl(ctx context.Context, seed string, opts Options) (Result,
 	defer guard.Close()
 
 	execOpts := append(chromedp.DefaultExecAllocatorOptions[:],
-		chromedp.NoFirstRun, chromedp.NoDefaultBrowserCheck, chromedp.IgnoreCertErrors)
+		chromedp.NoFirstRun, chromedp.NoDefaultBrowserCheck, chromedp.IgnoreCertErrors,
+		// Keep every frame in the page's own process, where the navigation
+		// check below sees it. A cross-site frame would otherwise run as a
+		// separate target that the check does not cover.
+		chromedp.Flag("disable-site-isolation-trials", true))
 	allocCtx, cancelAlloc := chromedp.NewExecAllocator(ctx, append(execOpts, guard.ChromeOptions()...)...)
 	defer cancelAlloc()
 

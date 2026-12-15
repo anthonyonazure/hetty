@@ -1,15 +1,18 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -318,5 +321,116 @@ func TestLargeKnownLengthBodiesKeepTheirLength(t *testing.T) {
 	}
 	if res.ContentLength != int64(len(want)) || !bytes.Equal(got, want) {
 		t.Errorf("client got a %d-byte body declared as %d bytes, want the original %d bytes", len(got), res.ContentLength, len(want))
+	}
+}
+
+// rawServer accepts one connection, reads only the request head, and replies
+// with head; then it runs after(conn) without ever reading the request body.
+func rawServer(t *testing.T, head string, after func(net.Conn, *bufio.Reader)) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done); ln.Close() })
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil || line == "\r\n" {
+				break
+			}
+		}
+		_, _ = conn.Write([]byte(head))
+		if after != nil {
+			after(conn, br)
+		}
+		<-done
+	}()
+	return ln.Addr().String()
+}
+
+// When a server answers a large upload before reading it, the response
+// modifiers (the scanner and extensions look at the request) get only the
+// start of the body, not the upload still streaming to the server.
+func TestResponseModifiersSeeOnlyTheStartOfALargeUpload(t *testing.T) {
+	withInspectSize(t, 64<<10)
+	addr := rawServer(t, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", nil)
+
+	p := newTestProxy(t)
+	seen := int64(-1)
+	p.UseResponseModifier(func(next ResponseModifyFunc) ResponseModifyFunc {
+		return func(res *http.Response) error {
+			if res.Request != nil && res.Request.Body != nil {
+				b, _ := io.ReadAll(res.Request.Body)
+				atomic.StoreInt64(&seen, int64(len(b)))
+			}
+			return next(res)
+		}
+	})
+	upload := bytes.Repeat([]byte("u"), 4<<20)
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/upload", bytes.NewReader(upload))
+	res, err := proxiedClient(t, p).Do(req)
+	if err != nil {
+		t.Fatalf("request through the proxy failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, res.Body)
+	_ = res.Body.Close()
+	n := atomic.LoadInt64(&seen)
+	if n < 0 {
+		t.Fatal("the response modifier never ran")
+	}
+	if n > maxInspectSize {
+		t.Fatalf("a response modifier read %d bytes of the upload, more than the %d-byte limit", n, maxInspectSize)
+	}
+}
+
+// A protocol switch passes through: the client gets the handshake at once and
+// the connection carries data both ways.
+func TestProtocolSwitchPassesThrough(t *testing.T) {
+	addr := rawServer(t, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n",
+		func(conn net.Conn, br *bufio.Reader) {
+			buf := make([]byte, 4)
+			if _, err := io.ReadFull(br, buf); err == nil {
+				_, _ = conn.Write(buf)
+			}
+		})
+	p := newTestProxy(t)
+	p.UseResponseModifier(wholeResponseReader(new(int64)))
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = conn.Write([]byte("GET http://" + addr + "/ HTTP/1.1\r\nHost: " + addr +
+		"\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"))
+	br := bufio.NewReader(conn)
+	status, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(status, "101") {
+		t.Fatalf("no protocol switch reached the client: %q, %v", status, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	_, _ = conn.Write([]byte("ping"))
+	echo := make([]byte, 4)
+	if _, err := io.ReadFull(br, echo); err != nil || string(echo) != "ping" {
+		t.Fatalf("the switched connection did not carry data: %q, %v", echo, err)
 	}
 }

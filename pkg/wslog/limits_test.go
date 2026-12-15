@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // withLimits runs a test with small history limits.
@@ -17,15 +18,17 @@ func withLimits(t *testing.T, text, total, msgs, conns int) {
 }
 
 func TestLongMessagesAreTruncated(t *testing.T) {
-	withLimits(t, 16, 1<<20, 100, 10)
+	// 17 bytes ends inside the ninth two-byte character, so the cut must step
+	// back to 16 bytes to keep the text valid.
+	withLimits(t, 17, 1<<20, 100, 10)
 	s := New()
 	id := s.Open("ws://example.com/")
 	s.LogMessage(id, "ws://example.com/", false, "text", strings.Repeat("é", 20), false, 40)
 	m := s.Messages("")[0]
-	if len(m.Text) > 16 || !m.Truncated || m.Length != 40 {
-		t.Fatalf("stored %d bytes (truncated=%v, length=%d), want at most 16, truncated, length 40", len(m.Text), m.Truncated, m.Length)
+	if len(m.Text) > 17 || !m.Truncated || m.Length != 40 {
+		t.Fatalf("stored %d bytes (truncated=%v, length=%d), want at most 17, truncated, length 40", len(m.Text), m.Truncated, m.Length)
 	}
-	if !strings.HasPrefix(strings.Repeat("é", 20), m.Text) {
+	if !utf8.ValidString(m.Text) || m.Text != strings.Repeat("é", 8) {
 		t.Fatalf("truncation split a character: %q", m.Text)
 	}
 }

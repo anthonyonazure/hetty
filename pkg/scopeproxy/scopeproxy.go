@@ -116,6 +116,8 @@ var specialNets = func() []*net.IPNet {
 		"198.51.100.0/24", // documentation
 		"203.0.113.0/24",  // documentation
 		"240.0.0.0/4",     // reserved, and broadcast
+		"::/96",           // IPv4-compatible IPv6 (deprecated), and :: and ::1
+		"fec0::/10",       // site-local IPv6 (deprecated, still routed locally by some networks)
 		"64:ff9b::/96",    // NAT64, which can lead to private IPv4
 		"64:ff9b:1::/48",  // local-use NAT64
 		"100::/64",        // discard
@@ -137,6 +139,8 @@ type Proxy struct {
 	mu         sync.Mutex
 	refused    map[string]bool
 	refusedLog []string
+	closed     bool
+	tunnels    map[net.Conn]bool // both ends of every open CONNECT tunnel
 }
 
 // maxRefusedLog bounds how many refused hosts are remembered for reporting.
@@ -152,7 +156,7 @@ func Start(scope *Scope, allowAddr func(net.IP) bool) (*Proxy, error) {
 	if err != nil {
 		return nil, fmt.Errorf("scopeproxy: %w", err)
 	}
-	p := &Proxy{scope: scope, allowAddr: allowAddr, ln: ln, refused: map[string]bool{}}
+	p := &Proxy{scope: scope, allowAddr: allowAddr, ln: ln, refused: map[string]bool{}, tunnels: map[net.Conn]bool{}}
 	p.transport = &http.Transport{
 		Proxy:                 nil, // never hand traffic to another proxy
 		DialContext:           p.dial,
@@ -170,10 +174,42 @@ func Start(scope *Scope, allowAddr func(net.IP) bool) (*Proxy, error) {
 // URL is the proxy's address, for Chrome's --proxy-server.
 func (p *Proxy) URL() string { return "http://" + p.ln.Addr().String() }
 
-// Close stops the proxy and its connections.
+// Close stops the proxy and all its connections, tunnels included (the HTTP
+// server does not track a connection once it is taken over for a tunnel).
 func (p *Proxy) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	for c := range p.tunnels {
+		c.Close()
+	}
+	p.mu.Unlock()
 	p.transport.CloseIdleConnections()
 	return p.srv.Close()
+}
+
+// track records the ends of a tunnel so Close can end it. It reports false,
+// having closed them, when the proxy is already closed.
+func (p *Proxy) track(conns ...net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		for _, c := range conns {
+			c.Close()
+		}
+		return false
+	}
+	for _, c := range conns {
+		p.tunnels[c] = true
+	}
+	return true
+}
+
+func (p *Proxy) untrack(conns ...net.Conn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range conns {
+		delete(p.tunnels, c)
+	}
 }
 
 // Refused lists the hosts (host:port) the proxy refused, in order, at most
@@ -316,6 +352,10 @@ func (p *Proxy) tunnel(w http.ResponseWriter, r *http.Request) {
 		upstream.Close()
 		return
 	}
+	if !p.track(client, upstream) {
+		return
+	}
+	defer p.untrack(client, upstream)
 	if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		client.Close()
 		upstream.Close()

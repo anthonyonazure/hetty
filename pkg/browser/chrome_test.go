@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -99,6 +100,7 @@ func crawlTarget(t *testing.T, c *Crawler, target string) Result {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	res, err := c.Crawl(ctx, target+"/", Options{MaxDepth: 2, MaxPages: 20, WaitMs: 400, TimeoutMs: 80000})
+	skipIfNoSandbox(t, err)
 	if err != nil {
 		t.Fatalf("crawl failed: %v", err)
 	}
@@ -151,5 +153,68 @@ func TestBrowserCrawlRefusesNavigationsOffScope(t *testing.T) {
 		if strings.HasPrefix(u, other.base) {
 			t.Errorf("crawled %s, outside the scope", u)
 		}
+	}
+}
+
+// A frame from another in-scope host is cross-site, so Chrome runs it in its
+// own process (site isolation). Navigations it starts toward a host outside
+// the scope are refused too.
+func TestBrowserCrawlRefusesNavigationsFromIsolatedFrames(t *testing.T) {
+	needChrome(t)
+	ln6, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skip("SKIPPED: no IPv6 loopback for a third host")
+	}
+	var escaped, framed int32
+	third := &httptest.Server{Listener: ln6, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&escaped, 1)
+		_, _ = w.Write([]byte("<html><body>third host</body></html>"))
+	})}}
+	third.Start()
+	defer third.Close()
+	thirdBase := "http://" + ln6.Addr().String()
+
+	frameHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&framed, 1)
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body><script>setTimeout(function () { location.href = "` + thirdBase + `/escaped"; }, 50);</script></body></html>`))
+	}))
+	defer frameHost.Close()
+	frameBase := strings.Replace(frameHost.URL, "127.0.0.1", "localhost", 1)
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		if r.URL.Path == "/next" {
+			_, _ = w.Write([]byte(`<html><head><title>next</title></head><body>in scope</body></html>`))
+			return
+		}
+		_, _ = w.Write([]byte(`<html><body><a href="/next">next</a><iframe src="` + frameBase + `/inner"></iframe></body></html>`))
+	}))
+	defer target.Close()
+
+	c := New()
+	c.allowAddr = func(net.IP) bool { return true }
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	res, err := c.Crawl(ctx, target.URL+"/", Options{MaxDepth: 1, MaxPages: 5, WaitMs: 1000, TimeoutMs: 80000, AllowedHosts: []string{"localhost"}})
+	skipIfNoSandbox(t, err)
+	if err != nil {
+		t.Fatalf("crawl failed: %v", err)
+	}
+	if atomic.LoadInt32(&framed) == 0 {
+		t.Fatalf("the in-scope frame never loaded, so this proved nothing: %+v", res.Pages)
+	}
+	if n := atomic.LoadInt32(&escaped); n != 0 {
+		t.Fatalf("a cross-site frame navigated off the scope (%d request(s) reached the third host)", n)
+	}
+}
+
+// skipIfNoSandbox skips, saying so, where Chrome cannot start because the
+// system refuses its sandbox (some Linux build machines). Hetty's browser
+// features cannot run there either, with or without these checks.
+func skipIfNoSandbox(t *testing.T, err error) {
+	t.Helper()
+	if err != nil && strings.Contains(err.Error(), "No usable sandbox") {
+		t.Skip("SKIPPED: Chrome cannot start here (the system refuses its sandbox), so the browser was not tested")
 	}
 }

@@ -51,6 +51,11 @@ func TestCaptureCannotReachOtherLocalHosts(t *testing.T) {
 	defer target.Close()
 
 	res, err := Capture(context.Background(), target.URL+"/", Options{WaitMs: 500, TimeoutMs: 60000})
+	if err != nil && strings.Contains(err.Error(), "No usable sandbox") {
+		// Some Linux build machines refuse Chrome's sandbox; screenshots
+		// cannot run there at all, with or without the scope filter.
+		t.Skip("SKIPPED: Chrome cannot start here (the system refuses its sandbox), so the browser was not tested")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

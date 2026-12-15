@@ -100,10 +100,11 @@ func TestMCPToolsReachAllowedTargets(t *testing.T) {
 }
 
 // No tool follows a redirect off the list. Every network tool is pointed at an
-// allowed server that redirects everything to a host off the list; looping
-// over the registered tools covers tools added later too. (recon_subdomains
-// queries the certificate log, a closed local port in tests; its HTTP client
-// is the one fingerprint uses.)
+// allowed server that redirects everything to a host off the list, and must
+// be seen to reach it, so a tool that fails before sending anything does not
+// pass by default. Looping over the registered tools covers tools added later.
+// recon_subdomains takes a bare domain; its certificate log lookup goes to the
+// same redirecting server.
 func TestMCPRedirectsStayOnTheList(t *testing.T) {
 	elsewhere, hits := countingServer(t)
 	offList := strings.Replace(elsewhere.URL, "127.0.0.1", "localhost", 1)
@@ -113,6 +114,9 @@ func TestMCPRedirectsStayOnTheList(t *testing.T) {
 		http.Redirect(w, r, offList+"/landing", http.StatusTemporaryRedirect)
 	}))
 	defer bouncer.Close()
+	saved := mcpCTLogURL
+	mcpCTLogURL = bouncer.URL
+	defer func() { mcpCTLogURL = saved }()
 
 	srv := buildMCPServer(mustAllow(t, "127.0.0.1"))
 	tested := 0
@@ -120,14 +124,22 @@ func TestMCPRedirectsStayOnTheList(t *testing.T) {
 		if tool.TargetArg == "" {
 			continue
 		}
+		target := bouncer.URL + "/"
+		if tool.TargetArg == "domain" {
+			target = "127.0.0.1"
+		}
+		before := atomic.LoadInt32(&bounced)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		b, _ := json.Marshal(map[string]interface{}{tool.TargetArg: bouncer.URL + "/"})
-		_, _ = srv.CallTool(ctx, tool.Name, b)
+		b, _ := json.Marshal(map[string]interface{}{tool.TargetArg: target})
+		text, _ := srv.CallTool(ctx, tool.Name, b)
 		cancel()
+		if atomic.LoadInt32(&bounced) == before {
+			t.Errorf("%s never reached the allowed server, so its redirects were not tested: %.200s", tool.Name, text)
+		}
 		tested++
 	}
-	if tested < 8 || atomic.LoadInt32(&bounced) == 0 {
-		t.Fatalf("only %d tools reached the allowed server (%d requests), so the check proved nothing", tested, bounced)
+	if tested < 8 {
+		t.Fatalf("only %d network tools were tested", tested)
 	}
 	if n := atomic.LoadInt32(hits); n != 0 {
 		t.Fatalf("a redirect took %d request(s) to a host off the list", n)

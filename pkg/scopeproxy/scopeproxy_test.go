@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func counting(t *testing.T, tlsServer bool) (*httptest.Server, *int32) {
@@ -127,6 +128,7 @@ func TestIsPublicAddr(t *testing.T) {
 		"127.0.0.1", "127.9.9.9", "::1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254",
 		"fe80::1", "fc00::1", "fd12::1", "100.64.0.1", "0.0.0.0", "::", "::ffff:10.0.0.1",
 		"::ffff:127.0.0.1", "224.0.0.1", "255.255.255.255", "64:ff9b::a00:1", "198.18.0.1",
+		"fec0::1", "feff::1", "::a00:1",
 	} {
 		if IsPublicAddr(net.ParseIP(s)) {
 			t.Errorf("%s should not be public", s)
@@ -146,4 +148,44 @@ func TestScopeMatchesHostSpellings(t *testing.T) {
 			t.Errorf("%q should not be in scope", h)
 		}
 	}
+}
+
+// Closing the proxy ends open tunnels too, so nothing outlives a crawl.
+func TestCloseEndsOpenTunnels(t *testing.T) {
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	go func() {
+		if c, err := upstream.Accept(); err == nil {
+			defer c.Close()
+			_, _ = io.Copy(io.Discard, c) // hold the tunnel open
+		}
+	}()
+
+	p, _ := Start(NewScope("127.0.0.1"), nil)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(p.URL(), "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("CONNECT " + upstream.Addr().String() + " HTTP/1.1\r\nHost: " + upstream.Addr().String() + "\r\n\r\n"))
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	status := make([]byte, 12)
+	if _, err := io.ReadFull(conn, status); err != nil || !strings.Contains(string(status), "200") {
+		t.Fatalf("tunnel not opened: %q, %v", status, err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(conn, 27)) // rest of the status reply
+
+	_ = p.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+		t.Fatalf("the tunnel stayed open after Close (read: %v)", err)
+	}
+}
+
+func isTimeout(err error) bool {
+	ne, ok := err.(net.Error)
+	return ok && ne.Timeout()
 }

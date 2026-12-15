@@ -27,7 +27,12 @@ var ulidEntropy = rand.New(rand.NewSource(time.Now().UnixNano()))
 
 type contextKey int
 
-const reqIDKey contextKey = 0
+const (
+	reqIDKey contextKey = iota
+	// inspectBodyKey holds the start of a request body too large to hold,
+	// for response modifiers that look at the request.
+	inspectBodyKey
+)
 
 // Proxy implements http.Handler and offers MITM behaviour for modifying
 // HTTP requests and responses.
@@ -196,11 +201,13 @@ func (p *Proxy) modifyRequest(r *http.Request) {
 	}
 
 	// Too large to hold: the modifiers see the first maxInspectSize bytes,
-	// then the whole body streams to the server unchanged.
+	// then the whole body streams to the server unchanged. Response modifiers
+	// get the same start (see modifyResponse), never the streaming body.
 	contentLength, header := r.ContentLength, r.Header.Get("Content-Length")
 	r.Body = io.NopCloser(bytes.NewReader(split.prefix))
 	r.ContentLength = int64(len(split.prefix))
 	fn(r)
+	*r = *r.WithContext(context.WithValue(r.Context(), inspectBodyKey, split.prefix))
 	r.Body = split.stream(nil)
 	r.ContentLength = contentLength
 	restoreContentLength(r.Header, header)
@@ -211,6 +218,29 @@ func (p *Proxy) modifyResponse(res *http.Response) error {
 
 	for i := len(p.resModifiers) - 1; i >= 0; i-- {
 		fn = p.resModifiers[i](fn)
+	}
+
+	// A request body too large to hold may still be streaming to the server.
+	// Modifiers that look at the request get its start, never the live body.
+	if res.Request != nil {
+		if start, ok := res.Request.Context().Value(inspectBodyKey).([]byte); ok {
+			sent := res.Request
+			view := *sent
+			view.Body = io.NopCloser(bytes.NewReader(start))
+			view.ContentLength = int64(len(start))
+			res.Request = &view
+			defer func() { res.Request = sent }()
+		}
+	}
+
+	// A protocol switch (such as a WebSocket handshake) has no body to read:
+	// its body is the upgraded connection, which must reach the client as is.
+	if res.StatusCode == http.StatusSwitchingProtocols {
+		upgraded := res.Body
+		res.Body = http.NoBody
+		err := fn(res)
+		res.Body = upgraded
+		return err
 	}
 
 	split, err := splitBody(res.Body)
