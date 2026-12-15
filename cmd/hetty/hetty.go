@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"strings"
 	"time"
 
 	"github.com/chromedp/chromedp"
@@ -81,7 +80,7 @@ Options:
     --cert         Path to root CA certificate. Creates file if it doesn't exist. (Default: "~/.hetty/hetty_cert.pem")
     --key          Path to root CA private key. Creates file if it doesn't exist. (Default: "~/.hetty/hetty_key.pem")
     --db           Database file path. Creates file if it doesn't exist. (Default: "~/.hetty/hetty.db")
-    --addr         TCP address for HTTP server to listen on, in the form \"host:port\". (Default: ":8080")
+    --addr         TCP address for HTTP server to listen on, in the form \"host:port\". (Default: "127.0.0.1:8080")
     --chrome       Launch Chrome with proxy settings applied and certificate errors ignored. (Default: false)
     --verbose      Enable verbose logging.
     --json         Encode logs as JSON, instead of pretty/human readable output.
@@ -117,6 +116,7 @@ type HettyCommand struct {
 	msfPass     string
 	msfInsecure bool
 	authToken   string
+	allowedOrigins string
 }
 
 func NewHettyCommand() (*ffcli.Command, *Config) {
@@ -131,7 +131,7 @@ func NewHettyCommand() (*ffcli.Command, *Config) {
 	fs.StringVar(&cmd.key, "key", "~/.hetty/hetty_key.pem",
 		"Path to root CA private key. Creates a new private key if file doesn't exist.")
 	fs.StringVar(&cmd.db, "db", "~/.hetty/hetty.db", "Database file path. Creates file if it doesn't exist.")
-	fs.StringVar(&cmd.addr, "addr", ":8080", "TCP address to listen on, in the form \"host:port\".")
+	fs.StringVar(&cmd.addr, "addr", defaultAddr, "TCP address to listen on, in the form \"host:port\". Defaults to this machine only; use e.g. \":8080\" to listen on every interface.")
 	fs.BoolVar(&cmd.chrome, "chrome", false, "Launch Chrome with proxy settings applied and certificate errors ignored.")
 	fs.BoolVar(&cmd.version, "version", false, "Output version.")
 	fs.BoolVar(&cmd.version, "v", false, "Output version.")
@@ -147,6 +147,8 @@ func NewHettyCommand() (*ffcli.Command, *Config) {
 	fs.StringVar(&cmd.msfUser, "msf-user", "msf", "Metasploit RPC username.")
 	fs.StringVar(&cmd.msfPass, "msf-pass", "", "Metasploit RPC password.")
 	fs.BoolVar(&cmd.msfInsecure, "msf-insecure", true, "Skip TLS verification for the Metasploit RPC endpoint (self-signed by default).")
+	fs.StringVar(&cmd.allowedOrigins, "allowed-origins", "",
+		"Comma-separated extra origins (e.g. \"http://hetty.lan:8080\") the admin UI and API accept, for reaching Hetty under a DNS name or from a dev server.")
 	fs.StringVar(&cmd.authToken, "auth-token", "", "Require this token (HTTP Basic password, Bearer, or X-Hetty-Token) for the admin UI + API. Recommended when binding to a non-localhost address.")
 
 	cmd.config.RegisterFlags(fs)
@@ -463,29 +465,15 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 
 	adminHandler := http.FileServer(http.FS(fsSub))
 	router := mux.NewRouter().SkipClean(true)
-	adminRouter := router.MatcherFunc(func(req *http.Request, match *mux.RouteMatch) bool {
-		hostname, _ := os.Hostname()
-		host, _, _ := net.SplitHostPort(req.Host)
 
-		// Serve local admin routes when either:
-		// - The `Host` is well-known, e.g. `hetty.proxy`, `localhost:[port]`
-		//   or the listen addr `[host]:[port]`.
-		// - The request is not for TLS proxying (e.g. no `CONNECT`) and not
-		//   for proxying an external URL. E.g. Request-Line (RFC 7230, Section 3.1.1)
-		//   has no scheme.
-		return strings.EqualFold(host, hostname) ||
-			req.Host == "hetty.proxy" ||
-			req.Host == fmt.Sprintf("%v:%v", "localhost", listenPort) ||
-			req.Host == fmt.Sprintf("%v:%v", listenHost, listenPort) ||
-			req.Method != http.MethodConnect && !strings.HasPrefix(req.RequestURI, "http://")
-	}).Subrouter().StrictSlash(true)
-
-	// Optional access control: when --auth-token is set, gate the admin UI and
-	// API (not proxied traffic) behind HTTP Basic auth (password == token) or a
-	// Bearer/X-Hetty-Token header. The pragmatic single-user alternative to RBAC
-	// when Hetty is bound to a network-reachable address.
+	// Admin routes refuse requests made by other websites (foreign Host or
+	// Origin, or form-style bodies on the API); see guard.go.
+	guard, err := newAdminGuard(listenHost, splitList(cmd.allowedOrigins))
+	if err != nil {
+		mainLogger.Fatal("Invalid admin access settings.", zap.Error(err))
+	}
+	adminRouter := newAdminSubrouter(router, listenHost, listenPort, guard, cmd.authToken)
 	if cmd.authToken != "" {
-		adminRouter.Use(authMiddleware(cmd.authToken))
 		mainLogger.Info("Admin UI + API require an auth token (--auth-token).")
 	}
 
