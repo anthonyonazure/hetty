@@ -229,6 +229,7 @@ func (s *Store) addInt(set *set, v int) {
 
 // setURL records a node's URL, keeping the text budget in step.
 func (s *Store) setURL(n *node, u string) {
+	u = validUTF8(u)
 	if u == n.url {
 		return
 	}
@@ -239,7 +240,7 @@ func (s *Store) setURL(n *node, u string) {
 }
 
 // clip keeps at most max bytes of v, cut on a UTF-8 boundary, as a fresh
-// copy: a slice of a long URL would keep all of it in memory.
+// copy (a slice of a long URL would keep all of it in memory) in valid UTF-8.
 func clip(v string, max int) string {
 	if len(v) > max {
 		cut := max
@@ -248,23 +249,32 @@ func clip(v string, max int) string {
 		}
 		v = v[:cut]
 	}
-	return strings.Clone(v)
+	return strings.Clone(validUTF8(v))
+}
+
+// validUTF8 replaces invalid UTF-8 bytes with the replacement character
+// U+FFFD. Saving would do so anyway (JSON strings are UTF-8), so doing it as
+// values are recorded keeps the map the same before and after a save and
+// load, instead of paths that differed only in invalid bytes merging later.
+func validUTF8(v string) string {
+	return strings.ToValidUTF8(v, "\uFFFD")
 }
 
 // jsonLen is how many bytes v takes once saved as a JSON string (without its
-// quotes): control characters become six-byte escapes, quotes and
-// backslashes two bytes, invalid UTF-8 a three-byte replacement character.
-// Counting this, rather than changing the text, keeps every path as it was.
+// quotes): control characters and the line separators become six-byte
+// escapes, quotes and backslashes two bytes. Counting this, rather than
+// changing the text, keeps every path as it was. (Invalid UTF-8, replaced
+// before storing, would be a six-byte escape too.)
 func jsonLen(v string) int {
 	n := 0
 	for i := 0; i < len(v); {
 		r, size := utf8.DecodeRuneInString(v[i:])
 		switch {
 		case r == utf8.RuneError && size == 1:
-			n += 3
+			n += 6
 		case r == '"' || r == '\\':
 			n += 2
-		case r < 0x20 || r == ' ' || r == ' ':
+		case r < 0x20 || r == '\u2028' || r == '\u2029':
 			n += 6
 		default:
 			n += size

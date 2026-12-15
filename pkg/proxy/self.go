@@ -74,9 +74,15 @@ func isSelf(ctx context.Context, u *url.URL, port string) bool {
 			p = "443"
 		}
 	}
+	if n, err := strconv.Atoi(p); err == nil {
+		p = strconv.Itoa(n) // "08080" is port 8080
+	}
 	if p != port {
 		return false
 	}
+	// Names are resolved here, on this machine. An upstream proxy elsewhere
+	// resolves them itself, but a name that leads back to this Hetty from there
+	// would have to point at this machine's own addresses, which is checked.
 	var ips []net.IP
 	if ip := net.ParseIP(u.Hostname()); ip != nil {
 		ips = []net.IP{ip}

@@ -247,23 +247,27 @@ func (e *Engine) load(path string) (*Extension, error) {
 	installHostAPI(e, ext)
 
 	ext.mu.Lock()
-	defer ext.mu.Unlock()
 	err = ext.guard(loadTimeout, func(context.Context) error {
 		_, err := ext.vm.RunScript(filepath.Base(path), string(src))
 		return err
 	})
 	if err != nil {
 		ext.publish = nil
+		ext.mu.Unlock()
 		return nil, fmt.Errorf("eval: %w", err)
 	}
-
-	// Only a fully loaded extension is handed to callers outside this engine;
-	// later registrations take effect at once (see register).
+	// Only a fully loaded extension is handed to callers outside this engine,
+	// and only after its lock is released: another part of Hetty taking its
+	// own lock and then this extension's must never wait on the reverse.
+	// Later registrations are handed over as they come (see register).
 	ext.loaded = true
-	for _, publish := range ext.publish {
-		publish()
-	}
+	publish := ext.publish
 	ext.publish = nil
+	ext.mu.Unlock()
+
+	for _, p := range publish {
+		p()
+	}
 
 	return ext, nil
 }

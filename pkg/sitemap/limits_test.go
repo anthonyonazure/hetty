@@ -321,3 +321,29 @@ func TestUnusualCharactersKeepPathsApart(t *testing.T) {
 		t.Fatal("saving and loading changed the map")
 	}
 }
+
+// Paths that differ only in invalid UTF-8 bytes are recorded the way they will
+// be saved (as U+FFFD), so the map is the same before and after a save and
+// load, rather than merging later.
+func TestInvalidUTF8IsRecordedAsSaved(t *testing.T) {
+	s := New()
+	for _, p := range []string{"/a%FFb", "/a%FEb", "/c%C3"} {
+		s.Add(Entry{URL: "https://ex.com" + p, Params: []string{"p\xff"}})
+	}
+	before := countNodes(s.Tree())
+	snap, _ := s.Snapshot()
+	again := New()
+	if err := again.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	if after := countNodes(again.Tree()); after != before {
+		t.Fatalf("the map had %d nodes before saving and %d after loading", before, after)
+	}
+	snap2, _ := again.Snapshot()
+	if string(snap) != string(snap2) {
+		t.Fatal("saving and loading changed the map")
+	}
+	if n := jsonLen("\xff"); n != 6 {
+		t.Fatalf("an invalid byte counts as %d saved bytes, want 6 (\\ufffd)", n)
+	}
+}

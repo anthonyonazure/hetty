@@ -214,8 +214,9 @@ func limitBuiltins(vm *goja.Runtime) {
 		}
 		_ = str.Set(name, func(c goja.FunctionCall) goja.Value {
 			s := thisString(name, c.This)
-			target := c.Argument(0).ToFloat()
-			// As the spec does: nothing to pad means the filler is never read.
+			// As the spec does: the length is truncated to an integer, and
+			// nothing to pad means the filler is never read.
+			target := math.Trunc(c.Argument(0).ToFloat())
 			if math.IsNaN(target) || target <= float64(s.Length()) {
 				return s
 			}
@@ -293,6 +294,9 @@ func limitBuiltins(vm *goja.Runtime) {
 		size := 0
 		for i := int64(0); i < n; i++ {
 			if i > 0 {
+				if over(float64(size + sep.Length())) {
+					tooBig("join")
+				}
 				size += sep.Length()
 				b.WriteString(sep)
 			}

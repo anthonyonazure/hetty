@@ -506,7 +506,7 @@ func TestProxyRefusesHettyThroughAnUpstreamProxy(t *testing.T) {
 	}
 	client := proxiedClient(t, p)
 	_, port, _ := net.SplitHostPort(selfAddr)
-	for _, target := range []string{"http://" + selfAddr + "/api/", "http://localhost:" + port + "/api/"} {
+	for _, target := range []string{"http://" + selfAddr + "/api/", "http://localhost:" + port + "/api/", "http://127.0.0.1:00" + port + "/api/"} {
 		if res, err := client.Get(target); err == nil {
 			_ = res.Body.Close()
 			if res.StatusCode == http.StatusOK {

@@ -59,11 +59,13 @@ type Extension struct {
 	loaded  bool
 }
 
-// register hands a registration over now if the extension has loaded, or
-// once it has. The caller holds ext.mu.
+// register hands a registration over once the extension has loaded. The
+// caller holds ext.mu and is inside a call into the script, possibly one
+// Intruder made while holding its own lock (a payload generator), so after
+// loading the hand-over happens on its own goroutine, never in the call.
 func (ext *Extension) register(fn func()) {
 	if ext.loaded {
-		fn()
+		go fn()
 		return
 	}
 	ext.publish = append(ext.publish, fn)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,17 +23,57 @@ func withCallLimits(t *testing.T, call, load time.Duration) {
 	t.Cleanup(func() { callTimeout, loadTimeout = savedCall, savedLoad })
 }
 
+// stubIntruder locks the way Intruder does: registering takes the write lock,
+// and running generators holds the read lock while they run.
 type stubIntruder struct {
+	mu         sync.RWMutex
 	processors map[string]func(string) (string, error)
 	generators map[string]func() ([]string, error)
 }
 
 func (s *stubIntruder) RegisterProcessor(id string, fn func(string) (string, error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.processors[id] = fn
 }
 
 func (s *stubIntruder) RegisterGenerator(id string, fn func() ([]string, error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.generators[id] = fn
+}
+
+func (s *stubIntruder) processor(id string) func(string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.processors[id]
+}
+
+func (s *stubIntruder) count() (int, int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.processors), len(s.generators)
+}
+
+// runGenerator runs a generator holding the read lock, as Intruder's
+// expandGenerators does.
+func (s *stubIntruder) runGenerator(id string) ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.generators[id]()
+}
+
+// waitForProcessor waits for a registration handed over in the background.
+func (s *stubIntruder) waitForProcessor(t *testing.T, id string) func(string) (string, error) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p := s.processor(id); p != nil {
+			return p
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return nil
 }
 
 func newTestEngine(t *testing.T, cfg Config) (*Engine, *stubIntruder) {
@@ -116,10 +157,10 @@ func TestEndlessLoopsAreStoppedEverywhere(t *testing.T) {
 			_, _ = x.runAction(x.actions[0], ActionRequest{Method: "GET", URL: "http://127.0.0.1/"})
 		}},
 		"payload processor": {`hetty.registerPayloadProcessor({id: "proc", process: function () { ` + loop + ` }});`, func(*Extension) {
-			_, _ = in.processors["ext:test:proc"]("x")
+			_, _ = in.processor("ext:test:proc")("x")
 		}},
 		"payload generator": {`hetty.registerPayloadGenerator({id: "gen", generate: function () { ` + loop + ` }});`, func(*Extension) {
-			_, _ = in.generators["ext:test:gen"]()
+			_, _ = in.runGenerator("ext:test:gen")
 		}},
 		"value read back": {`hetty.on("request", function (req) { Object.defineProperty(req, "body", {get: function () { ` + loop + ` }}); });`, func(x *Extension) {
 			x.runRequestHooks(testRequest("http://127.0.0.1/"))
@@ -255,6 +296,8 @@ hetty.on("request", function () {
   attempt("join", function () { new Array(2e6).join("xx"); });
   // join counts what the items really hold, not just how many there are.
   attempt("joinItems", function () { ["x".repeat(600000), "y".repeat(600000)].join(""); });
+  // Separators after the last real item count too.
+  attempt("joinTrailing", function () { ["x".repeat(900000)].concat(new Array(100)).join("y".repeat(2000)); });
   attempt("small", function () {
     if ("ab".repeat(3) !== "ababab" || [1, 2].join("-") !== "1-2" || [1, , null, 3].join() !== "1,,,3" ||
         "7".padStart(3, "0") !== "007" || "7".padEnd(3) !== "7  " || [0, 0, 0].fill(5, 1).join("") !== "055") throw "wrong";
@@ -264,6 +307,7 @@ hetty.on("request", function () {
     // Nothing to pad: the filler is never read.
     var touched = false;
     if ("abc".padStart(2, {toString: function () { touched = true; return "x"; }}) !== "abc" || touched) throw "pad filler";
+    if ("abc".padEnd(3.5, {toString: function () { touched = true; return "x"; }}) !== "abc" || touched) throw "pad fraction";
     // Unpaired surrogates survive.
     var lone = "\uD800";
     if (lone.repeat(2).charCodeAt(1) !== 0xD800 || lone.padEnd(2, lone).charCodeAt(1) !== 0xD800 ||
@@ -283,7 +327,7 @@ hetty.on("request", function () {
 	x.mu.Lock()
 	results := x.vm.Get("results").Export().(map[string]interface{})
 	x.mu.Unlock()
-	for _, name := range []string{"repeat", "padStart", "padEnd", "fill", "join", "joinItems"} {
+	for _, name := range []string{"repeat", "padStart", "padEnd", "fill", "join", "joinItems", "joinTrailing"} {
 		if r, _ := results[name].(string); !strings.Contains(r, "size limit") {
 			t.Errorf("%s: %q, want a size limit error", name, r)
 		}
@@ -332,11 +376,11 @@ hetty.registerPayloadGenerator({id: "g", generate: function () { return []; }});
 throw new Error("broken extension");`); err == nil {
 		t.Fatal("the broken extension loaded")
 	}
-	if len(in.processors) != 0 || len(in.generators) != 0 {
-		t.Fatalf("a failed load published %d processor(s) and %d generator(s)", len(in.processors), len(in.generators))
+	if np, ng := in.count(); np != 0 || ng != 0 {
+		t.Fatalf("a failed load published %d processor(s) and %d generator(s)", np, ng)
 	}
 	mustLoad(t, e, `hetty.registerPayloadProcessor({id: "p", process: function (s) { return s + "!"; }});`)
-	if got, err := in.processors["ext:test:p"]("hi"); err != nil || got != "hi!" {
+	if got, err := in.processor("ext:test:p")("hi"); err != nil || got != "hi!" {
 		t.Fatalf("a loaded processor: %q, %v", got, err)
 	}
 }
@@ -349,11 +393,37 @@ func TestPayloadFunctionsRegisteredLaterArePublished(t *testing.T) {
   hetty.registerPayloadProcessor({id: "late", process: function (s) { return s + "?"; }});
 });`)
 	x.runRequestHooks(testRequest("http://127.0.0.1/"))
-	p, ok := in.processors["ext:test:late"]
-	if !ok {
+	p := in.waitForProcessor(t, "ext:test:late")
+	if p == nil {
 		t.Fatal("a processor registered after loading never reached Intruder")
 	}
 	if got, err := p("x"); err != nil || got != "x?" {
 		t.Fatalf("the late processor: %q, %v", got, err)
+	}
+}
+
+// A generator that registers another payload function while Intruder runs it
+// (holding its lock) does not deadlock Hetty.
+func TestRegisteringFromAGeneratorDoesNotDeadlock(t *testing.T) {
+	e, in := newTestEngine(t, Config{})
+	mustLoad(t, e, `hetty.registerPayloadGenerator({id: "gen", generate: function () {
+  hetty.registerPayloadProcessor({id: "fromgen", process: function (s) { return s; }});
+  return ["a"];
+}});`)
+	done := make(chan error, 1)
+	go func() {
+		_, err := in.runGenerator("ext:test:gen")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("the generator failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock: registering from a generator never returned")
+	}
+	if in.waitForProcessor(t, "ext:test:fromgen") == nil {
+		t.Fatal("the processor registered from the generator never arrived")
 	}
 }

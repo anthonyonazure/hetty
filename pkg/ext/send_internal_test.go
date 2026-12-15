@@ -116,7 +116,7 @@ func TestSendWithoutARequestUsesTheAllowedHostsOnly(t *testing.T) {
 	e, in := newTestEngine(t, Config{})
 	mustLoad(t, e, `hetty.registerPayloadProcessor({id: "p", process: function (to) {
   try { return "ok:" + hetty.send({url: to}).status; } catch (e) { return "err:" + e; } }});`)
-	if got, _ := in.processors["ext:test:p"](srv.URL + "/"); !strings.HasPrefix(got, "err:") {
+	if got, _ := in.processor("ext:test:p")(srv.URL + "/"); !strings.HasPrefix(got, "err:") {
 		t.Errorf("send from a payload processor: %q, want it refused", got)
 	}
 	if n := atomic.LoadInt32(hits); n != 0 {
