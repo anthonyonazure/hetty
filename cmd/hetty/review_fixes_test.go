@@ -138,11 +138,22 @@ func TestCrawlScanStaysOnTheTarget(t *testing.T) {
 	defer other.Close()
 	// Same machine, different host name, so it is a different site.
 	otherURL := strings.Replace(other.URL, "127.0.0.1", "localhost", 1)
+	var inside int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`<html><body><a href="` + otherURL + `/page?q=1">partner</a></body></html>`))
+		switch r.URL.Path {
+		case "/inside":
+			atomic.AddInt32(&inside, 1)
+			_, _ = w.Write([]byte("<html><body>inside</body></html>"))
+		case "/away":
+			http.Redirect(w, r, otherURL+"/redirected", http.StatusFound)
+		default:
+			_, _ = w.Write([]byte(`<html><body><a href="/inside?x=1">inside</a> <a href="/away">away</a> ` +
+				`<a href="` + otherURL + `/page?q=1">partner</a></body></html>`))
+		}
 	}))
 	defer target.Close()
 
+	// The Scanner page sends only page and depth limits.
 	status, out := doReq(t, srv.URL, "POST", "/api/scanner/crawl-scan", map[string]interface{}{
 		"seed":    target.URL + "/",
 		"options": map[string]interface{}{"maxDepth": 2, "maxPages": 10},
@@ -150,7 +161,23 @@ func TestCrawlScanStaysOnTheTarget(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("crawl-scan status %d: %v", status, out)
 	}
+	if atomic.LoadInt32(&inside) == 0 {
+		t.Fatal("the same-host page was never reached, so the test proves nothing")
+	}
 	if n := atomic.LoadInt32(&offTarget); n != 0 {
 		t.Fatalf("Crawl & Scan sent %d request(s) to a site other than the target", n)
+	}
+
+	// Hosts the caller lists explicitly are crawled, even with no limits given
+	// (this also shows the other site is reachable, so the check above is real).
+	status, out = doReq(t, srv.URL, "POST", "/api/scanner/crawl-scan", map[string]interface{}{
+		"seed":    target.URL + "/",
+		"options": map[string]interface{}{"allowedHosts": []string{"127.0.0.1", "localhost"}},
+	})
+	if status != 200 {
+		t.Fatalf("crawl-scan with allowed hosts: status %d: %v", status, out)
+	}
+	if atomic.LoadInt32(&offTarget) == 0 {
+		t.Fatal("an explicitly allowed host was not crawled")
 	}
 }

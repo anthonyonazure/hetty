@@ -565,7 +565,11 @@ func (a *restAPI) handleCollabInteractions(w http.ResponseWriter, r *http.Reques
 
 func optsOrDefault(o spider.Options) spider.Options {
 	if o.MaxPages == 0 && o.MaxDepth == 0 {
-		return spider.DefaultOptions()
+		// No limits given: use the defaults, but keep an explicit host list,
+		// which would otherwise be silently replaced by same-host scope.
+		d := spider.DefaultOptions()
+		d.AllowedHosts = o.AllowedHosts
+		return d
 	}
 	if o.MaxPages <= 0 {
 		o.MaxPages = 100
