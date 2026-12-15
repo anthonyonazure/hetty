@@ -136,7 +136,8 @@ seconds and on shutdown.
   that spreads a target list across other Hetty instances.
 - **External tools** page that runs 69 well known command line tools (nmap,
   nuclei, ffuf, sqlmap, subfinder and others) when they are installed, and
-  streams their output into the browser.
+  streams their output into the browser. Extra arguments are limited to each
+  tool's listed flags (see [Security model](#security-model)).
 - **Save destinations** for reports and snapshots: a local folder, a network
   share, S3 compatible storage, Azure Blob Storage, Google Drive or Box.
 
@@ -234,14 +235,15 @@ Node.js 16, so it cannot build this fork yet.
 
 ## Quick start
 
-1. **Start Hetty on your own machine only.**
+1. **Start Hetty.**
 
    ```sh
-   ./hetty --addr 127.0.0.1:8080
+   ./hetty
    ```
 
-   The default address is `:8080`, which listens on every network interface.
-   Binding to `127.0.0.1` keeps it private to your machine. The first run
+   By default Hetty listens on `127.0.0.1:8080`, so only this machine can reach
+   it. To expose it on purpose, for example as a distributed worker, see
+   [Security model](#security-model). The first run
    creates `~/.hetty/` with a database, an extensions folder, and a new root
    certificate and key. It also prints a few "Failed to restore tool state"
    warnings; on a fresh install they are harmless.
@@ -276,8 +278,9 @@ the fork's options. The full set:
 
 | Flag | What it does |
 | --- | --- |
-| `--addr` | Address to listen on (default `:8080`, all interfaces) |
+| `--addr` | Address to listen on (default `127.0.0.1:8080`, this machine only; `:8080` means every interface) |
 | `--auth-token` | Require this token for the web interface and API (HTTP Basic password, `Authorization: Bearer`, or `X-Hetty-Token`) |
+| `--allowed-origins` | Comma-separated extra origins the web interface and API accept, such as `http://hetty.lab.example:8080`, for reaching Hetty by a DNS name or through a reverse proxy |
 | `--cert`, `--key`, `--db` | Root certificate, key and database paths (default under `~/.hetty/`) |
 | `--chrome` | Launch Chrome configured to use the proxy |
 | `--rate` | Requests per second cap for the scanner, Intruder and spider (0 means no cap) |
@@ -317,8 +320,9 @@ claude mcp add hetty -- /path/to/hetty mcp
 <summary><b>REST API endpoints</b></summary>
 
 All endpoints sit next to the GraphQL API on the same address and are covered
-by `--auth-token` when it is set. Most scanner and testing endpoints work on the
-currently open project.
+by `--auth-token` when it is set. Requests that change data must send
+`Content-Type: application/json`. Most scanner and testing endpoints work on
+the currently open project.
 
 | Tool | Endpoints |
 | --- | --- |
@@ -350,19 +354,37 @@ currently open project.
 
 </details>
 
+## Security model
+
+Hetty's web interface and API share a port with the proxy and can start scans,
+run external tools and change project data, so they are locked down by default:
+
+- **This machine only.** Hetty listens on `127.0.0.1:8080` unless you pass
+  `--addr`.
+- **Only Hetty's own pages.** The interface and API refuse requests that a
+  browser sends on behalf of another website: an unrecognised `Host` header, an
+  `Origin` header from another site, or an API write that is not JSON. Command
+  line clients such as `curl`, which send no `Origin`, still work. Proxied
+  traffic and collaborator callbacks are not affected.
+- **External tools take only safe extra arguments.** Each tool has a short list
+  of flags it accepts. Flags that write files, load scripts, plugins, templates
+  or config, or run other programs are refused, and so are targets that start
+  with `-`. The External tools page shows the allowed flags for each tool.
+
+To expose Hetty on purpose, for example as a distributed worker, pass
+`--addr 0.0.0.0:8080` and always set `--auth-token`. If you reach it by a DNS
+name rather than `localhost` or an IP address, add that origin with
+`--allowed-origins`.
+
+The proxy port itself has no login, by design: anyone who can reach it can send
+traffic through it. That is one more reason to keep the default address.
+
 ## Limits
 
 Read these before you rely on the fork.
 
-- **Security defaults need care.** Hetty listens on every network interface by
-  default, and the web interface and API have no login unless you pass
-  `--auth-token`. The fork's API can start scans and run the external tools with
-  extra arguments, and it does not yet check which website a request came from,
-  so a malicious page open in your browser could reach it. Until that is fixed
-  in code, these steps narrow the exposure but do not close it: run with
-  `--addr 127.0.0.1:8080` so other machines cannot reach Hetty, set
-  `--auth-token`, use a separate browser profile for testing, and stop Hetty
-  when you are not using it.
+- **With `--auth-token` set, collaborator callbacks also need the token**, so
+  blind detection from remote targets does not work in that mode yet.
 - **Young code, one maintainer.** The fork's features were written over three
   days in June 2026. They have unit tests but little real-world use, unlike the
   upstream proxy core.
