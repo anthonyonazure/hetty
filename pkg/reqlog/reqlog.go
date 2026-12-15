@@ -168,7 +168,7 @@ func (svc *Service) RequestModifier(next proxy.RequestModifyFunc) proxy.RequestM
 			URL:       clone.URL,
 			Proto:     clone.Proto,
 			Header:    clone.Header,
-			Body:      body,
+			Body:      capLoggedBody(body),
 		}
 
 		err := svc.repo.StoreRequestLog(req.Context(), reqLog)
@@ -264,6 +264,19 @@ func ParseHTTPResponse(res *http.Response) (ResponseLog, error) {
 		StatusCode: res.StatusCode,
 		Status:     res.Status,
 		Header:     res.Header,
-		Body:       body,
+		Body:       capLoggedBody(body),
 	}, nil
+}
+
+// maxLoggedBodySize bounds the copy of a request or response body kept in the
+// log. The proxy still forwards the whole body; only the stored copy is
+// shortened. Without a bound, one very large body (or a small compressed one
+// that inflates) can exceed what the database accepts and crash Hetty.
+const maxLoggedBodySize = 32 << 20
+
+func capLoggedBody(body []byte) []byte {
+	if len(body) > maxLoggedBodySize {
+		return append([]byte(nil), body[:maxLoggedBodySize]...)
+	}
+	return body
 }

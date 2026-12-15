@@ -7,6 +7,7 @@ package spider
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -117,6 +118,7 @@ func (c *Crawler) Crawl(ctx context.Context, seed string, opts Options) (Result,
 	if err != nil {
 		return Result{}, err
 	}
+	client = scopedRedirects(client, seedURL, opts)
 
 	result := Result{Seed: seed}
 	visited := map[string]bool{normalize(seed): true}
@@ -251,6 +253,27 @@ func resolve(base *url.URL, link string) string {
 	}
 	abs.Fragment = ""
 	return abs.String()
+}
+
+// maxRedirects bounds how many redirects a single fetch follows.
+const maxRedirects = 10
+
+// scopedRedirects returns a copy of client that only follows redirects to URLs
+// inside the crawl's scope. Scope is otherwise checked on extracted links, so
+// without this a target could redirect the crawler to any host it likes,
+// including loopback, private-network and cloud-metadata addresses.
+func scopedRedirects(client *http.Client, seed *url.URL, opts Options) *http.Client {
+	c := *client
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxRedirects {
+			return fmt.Errorf("stopped after %d redirects", maxRedirects)
+		}
+		if !inScope(req.URL.String(), seed, opts) {
+			return fmt.Errorf("redirect to out-of-scope %s blocked", req.URL.Redacted())
+		}
+		return nil
+	}
+	return &c
 }
 
 func inScope(rawURL string, seed *url.URL, opts Options) bool {

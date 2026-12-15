@@ -132,8 +132,28 @@ func mpDecode(data []byte) (interface{}, error) {
 }
 
 type decoder struct {
-	data []byte
-	pos  int
+	data  []byte
+	pos   int
+	depth int
+}
+
+// maxDepth bounds collection nesting. Metasploit RPC replies are a few levels
+// deep; a hostile or impersonated endpoint could otherwise nest deeply enough
+// to exhaust the goroutine stack.
+const maxDepth = 64
+
+// enter checks that a collection claiming n entries, each at least minBytes
+// long, fits in the remaining input and is not nested too deeply. Lengths come
+// from the input, so they are checked before anything is allocated.
+func (d *decoder) enter(n, minBytes int) error {
+	if n < 0 || n > (len(d.data)-d.pos)/minBytes {
+		return fmt.Errorf("msgpack: collection of %d entries exceeds the remaining data", n)
+	}
+	if d.depth >= maxDepth {
+		return fmt.Errorf("msgpack: nesting deeper than %d levels", maxDepth)
+	}
+	d.depth++
+	return nil
 }
 
 func (d *decoder) readByte() (byte, error) {
@@ -315,6 +335,10 @@ func (d *decoder) readSint(n int) (interface{}, error) {
 }
 
 func (d *decoder) readArray(n int) (interface{}, error) {
+	if err := d.enter(n, 1); err != nil {
+		return nil, err
+	}
+	defer func() { d.depth-- }()
 	out := make([]interface{}, n)
 	for i := 0; i < n; i++ {
 		v, err := d.value()
@@ -327,6 +351,10 @@ func (d *decoder) readArray(n int) (interface{}, error) {
 }
 
 func (d *decoder) readMap(n int) (interface{}, error) {
+	if err := d.enter(n, 2); err != nil {
+		return nil, err
+	}
+	defer func() { d.depth-- }()
 	out := make(map[string]interface{}, n)
 	for i := 0; i < n; i++ {
 		k, err := d.value()

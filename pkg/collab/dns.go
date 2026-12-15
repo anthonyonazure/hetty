@@ -42,7 +42,9 @@ func (s *Server) DNSHost(token string) string {
 }
 
 // recordDNS stores a DNS interaction. The token is the leading label of the
-// queried name.
+// queried name. Only names under the configured domain whose token this
+// server issued are recorded: the listener is open to the network, and every
+// new name would otherwise create a new record bucket.
 func (s *Server) recordDNS(qname, remoteAddr string) {
 	token := qname
 	if i := strings.IndexByte(qname, '.'); i >= 0 {
@@ -54,6 +56,13 @@ func (s *Server) recordDNS(qname, remoteAddr string) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.dnsDomain == "" || !strings.HasSuffix(qname, "."+strings.ToLower(s.dnsDomain)) {
+		return
+	}
+	if _, ok := s.known[token]; !ok {
+		return
+	}
 
 	s.seq++
 	interaction := Interaction{

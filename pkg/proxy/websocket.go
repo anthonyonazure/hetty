@@ -66,8 +66,10 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		if i := strings.IndexByte(serverName, ':'); i >= 0 {
 			serverName = serverName[:i]
 		}
-		//nolint:gosec
-		serverConn, err = tls.DialWithDialer(dialer, "tcp", dialAddr, &tls.Config{ServerName: serverName, InsecureSkipVerify: true})
+		// Verify the upstream certificate, as the proxy does for ordinary
+		// HTTPS: the upgrade request carries the browser's cookies and
+		// authorization headers.
+		serverConn, err = tls.DialWithDialer(dialer, "tcp", dialAddr, &tls.Config{ServerName: serverName, RootCAs: p.wsRootCAs, MinVersion: tls.VersionTLS12})
 	} else {
 		serverConn, err = dialer.Dial("tcp", dialAddr)
 	}
