@@ -280,6 +280,7 @@ the fork's options. The full set:
 | --- | --- |
 | `--addr` | Address to listen on (default `127.0.0.1:8080`, this machine only; `:8080` means every interface) |
 | `--auth-token` | Require this token for the web interface and API (HTTP Basic password, `Authorization: Bearer`, or `X-Hetty-Token`) |
+| `--insecure-no-auth` | Allow listening on a network-reachable address without `--auth-token` (Hetty refuses by default) |
 | `--allowed-origins` | Comma-separated extra origins the web interface and API accept, such as `http://hetty.lab.example:8080`, for reaching Hetty by a DNS name or through a reverse proxy |
 | `--cert`, `--key`, `--db` | Root certificate, key and database paths (default under `~/.hetty/`) |
 | `--chrome` | Launch Chrome configured to use the proxy |
@@ -360,7 +361,8 @@ Hetty's web interface and API share a port with the proxy and can start scans,
 run external tools and change project data, so they are locked down by default:
 
 - **This machine only.** Hetty listens on `127.0.0.1:8080` unless you pass
-  `--addr`.
+  `--addr`, and it refuses to listen anywhere other machines can reach
+  without `--auth-token` (override with `--insecure-no-auth`).
 - **Only Hetty's own pages.** The interface and API refuse requests that a
   browser sends on behalf of another website: an unrecognised `Host` header, an
   `Origin` header from another site, or an API write that is not JSON. Command
@@ -370,14 +372,17 @@ run external tools and change project data, so they are locked down by default:
   of flags it accepts. Flags that write files, load scripts, plugins, templates
   or config, or run other programs are refused, and so are targets that start
   with `-`. Wordlists and other files passed to a tool, and local files or
-  folders given as a target, may not point at hidden files or system folders.
+  folders given as a target, may not point at hidden files, system folders or
+  credential stores, and secret scanners will not sweep the whole disk or
+  home folder. These file checks are a best-effort extra layer; the token
+  requirement is what keeps strangers away from the tools.
   The External tools page shows the allowed flags for each tool, and saved
   workflows and monitors are checked the same way.
 - **No framing by other sites.** Hetty's pages cannot be embedded in another
   site's page.
 
 To expose Hetty on purpose, for example as a distributed worker, pass
-`--addr 0.0.0.0:8080` and always set `--auth-token`. If you reach it by a DNS
+`--addr 0.0.0.0:8080 --auth-token <token>`. If you reach it by a DNS
 name rather than `localhost` or an IP address, add that origin with
 `--allowed-origins`.
 
