@@ -54,7 +54,16 @@ func New(cfg Config) *Client {
 		url:  cfg.URL,
 		user: cfg.User,
 		pass: cfg.Pass,
-		http: &http.Client{Transport: transport, Timeout: 60 * time.Second},
+		http: &http.Client{
+			Transport: transport,
+			Timeout:   60 * time.Second,
+			// msfrpcd has no reason to redirect, and following one could
+			// resend the login (username and password are in the body)
+			// somewhere else, even over plain HTTP.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("msf: the RPC endpoint redirected; redirects are not followed")
+			},
+		},
 	}
 }
 

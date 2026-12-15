@@ -253,3 +253,74 @@ func (r *recorder) status() int {
 	}
 	return r.code
 }
+
+// fakeConn reports a local address for GetCertificate.
+type fakeConn struct {
+	net.Conn
+	local net.Addr
+}
+
+func (c fakeConn) LocalAddr() net.Addr { return c.local }
+
+// An IP address offered as the name is not used: the certificate is for the
+// address the connection arrived on, so clients cannot make Hetty mint (and
+// keep) a certificate per address they invent.
+func TestTLSIgnoresIPAddressesOfferedAsNames(t *testing.T) {
+	caCert, caKey, _ := proxy.NewCA("Hetty test CA", "Hetty", time.Hour)
+	certs, _ := proxy.NewCertConfig(caCert, caKey)
+	guard, _ := newAdminGuard("127.0.0.1", nil)
+	cfg := adminTLSConfig(certs, guard)
+	hello := &tls.ClientHelloInfo{
+		ServerName: "198.51.100.9",
+		Conn:       fakeConn{local: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8080}},
+	}
+	c, err := cfg.GetCertificate(hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Leaf.IPAddresses) != 1 || !c.Leaf.IPAddresses[0].Equal(net.ParseIP("127.0.0.1")) {
+		t.Fatalf("certificate made for %v, want the connection's own address 127.0.0.1", c.Leaf.IPAddresses)
+	}
+}
+
+// flakyListener fails its first few accepts with a temporary error, as a
+// listener does when file descriptors run out.
+type flakyListener struct {
+	net.Listener
+	failures int
+}
+
+type tempErr struct{}
+
+func (tempErr) Error() string   { return "too many open files" }
+func (tempErr) Temporary() bool { return true }
+func (tempErr) Timeout() bool   { return false }
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.failures > 0 {
+		l.failures--
+		return nil, tempErr{}
+	}
+	return l.Listener.Accept()
+}
+
+// A temporary accept failure does not stop the port for good.
+func TestTemporaryAcceptErrorsAreRetried(t *testing.T) {
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, caKey, _ := proxy.NewCA("Hetty test CA", "Hetty", time.Hour)
+	certs, _ := proxy.NewCertConfig(caCert, caKey)
+	guard, _ := newAdminGuard("127.0.0.1", nil)
+	ln := newSniffListener(&flakyListener{Listener: raw, failures: 3}, adminTLSConfig(certs, guard))
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+	client := &http.Client{Timeout: 3 * time.Second}
+	res, err := client.Get("http://" + raw.Addr().String() + "/")
+	if err != nil {
+		t.Fatalf("the port stopped serving after temporary accept errors: %v", err)
+	}
+	res.Body.Close()
+}

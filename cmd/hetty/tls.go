@@ -23,6 +23,9 @@ const tlsRecordHandshake = 0x16
 // gives up on it.
 var sniffTimeout = 30 * time.Second
 
+// maxAdminCerts bounds the admin certificate cache.
+const maxAdminCerts = 64
+
 // sniffListener hands the HTTP server plain connections as they are and TLS
 // connections wrapped for a handshake. Connections are classified off the
 // accept loop, so one that sends nothing holds up no other.
@@ -53,15 +56,33 @@ func newSniffListener(ln net.Listener, cfg *tls.Config) *sniffListener {
 }
 
 func (l *sniffListener) acceptLoop() {
+	var delay time.Duration
 	for {
 		c, err := l.Listener.Accept()
 		if err != nil {
+			// A temporary failure (such as running out of file descriptors)
+			// is retried with a growing pause, as http.Server does; only a
+			// lasting one ends the loop.
+			if ne, ok := err.(interface{ Temporary() bool }); ok && ne.Temporary() && !l.isClosed() {
+				if delay = 2 * delay; delay == 0 {
+					delay = 5 * time.Millisecond
+				} else if delay > time.Second {
+					delay = time.Second
+				}
+				select {
+				case <-time.After(delay):
+					continue
+				case <-l.done:
+					return
+				}
+			}
 			select {
 			case l.errs <- err:
 			case <-l.done:
 			}
 			return
 		}
+		delay = 0
 		l.mu.Lock()
 		if l.closed {
 			l.mu.Unlock()
@@ -110,6 +131,12 @@ func (l *sniffListener) Accept() (net.Conn, error) {
 	}
 }
 
+func (l *sniffListener) isClosed() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.closed
+}
+
 func (l *sniffListener) Close() error {
 	l.mu.Lock()
 	if !l.closed {
@@ -145,10 +172,17 @@ func adminTLSConfig(certs *proxy.CertConfig, guard *adminGuard) *tls.Config {
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"http/1.1"},
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			// An IP address offered as the name is not taken from the client
+			// (clients should never send one); the address the connection
+			// arrived on is used instead. Certificates are so only ever made
+			// for this Hetty's host names and its own addresses, a small set.
 			name := normaliseHostname(hello.ServerName)
-			if name == "" && hello.Conn != nil {
-				if a, ok := hello.Conn.LocalAddr().(*net.TCPAddr); ok {
-					name = a.IP.String()
+			if name == "" || net.ParseIP(name) != nil {
+				name = ""
+				if hello.Conn != nil {
+					if a, ok := hello.Conn.LocalAddr().(*net.TCPAddr); ok {
+						name = a.IP.String()
+					}
 				}
 			}
 			if !guard.certName(name) {
@@ -162,6 +196,9 @@ func adminTLSConfig(certs *proxy.CertConfig, guard *adminGuard) *tls.Config {
 			c, err := certs.CertFor(name)
 			if err != nil {
 				return nil, err
+			}
+			if len(cache) >= maxAdminCerts { // a safety net; the set above is small
+				cache = map[string]*tls.Certificate{}
 			}
 			cache[name] = c
 			return c, nil

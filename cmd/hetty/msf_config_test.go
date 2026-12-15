@@ -146,3 +146,32 @@ func TestMetasploitTrustsAPinnedCertificate(t *testing.T) {
 		t.Error("a missing --msf-cert file was accepted")
 	}
 }
+
+// The login is never resent to wherever the endpoint redirects, which could
+// be plain HTTP.
+func TestMetasploitDoesNotFollowRedirects(t *testing.T) {
+	var elsewhere int32
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&elsewhere, 1)
+	}))
+	defer plain.Close()
+	bouncer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+"/api/", http.StatusTemporaryRedirect)
+	}))
+	bouncer.TLS = &tls.Config{Certificates: []tls.Certificate{selfSigned(t, "msfrpcd.invalid")}}
+	bouncer.StartTLS()
+	defer bouncer.Close()
+
+	path := filepath.Join(t.TempDir(), "msfrpcd.pem")
+	_ = os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: bouncer.TLS.Certificates[0].Leaf.Raw}), 0o600)
+	c, err := msfClientFromArgs(t, "--msf-url", bouncer.URL+"/api/", "--msf-pass", "s3cret", "--msf-cert", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Login(context.Background()); err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("login through a redirect: %v, want it refused", err)
+	}
+	if n := atomic.LoadInt32(&elsewhere); n != 0 {
+		t.Fatalf("the login was resent to the redirect target %d time(s)", n)
+	}
+}
