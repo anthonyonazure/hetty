@@ -111,10 +111,7 @@ type HettyCommand struct {
 	aiModel     string
 	upstream    string
 	shodanKey   string
-	msfURL      string
-	msfUser     string
-	msfPass     string
-	msfInsecure bool
+	msf         msfFlags
 	authToken   string
 	allowedOrigins string
 	insecureNoAuth bool
@@ -144,10 +141,7 @@ func NewHettyCommand() (*ffcli.Command, *Config) {
 	fs.StringVar(&cmd.upstream, "upstream-proxy", "",
 		"Route outbound traffic through an upstream proxy (http://, https:// or socks5:// URL). Disabled when empty.")
 	fs.StringVar(&cmd.shodanKey, "shodan-key", "", "Shodan API key for OSINT host lookups. Falls back to SHODAN_API_KEY.")
-	fs.StringVar(&cmd.msfURL, "msf-url", "", "Metasploit RPC endpoint for auto-exploitation, e.g. https://127.0.0.1:55553/api/. Disabled when empty.")
-	fs.StringVar(&cmd.msfUser, "msf-user", "msf", "Metasploit RPC username.")
-	fs.StringVar(&cmd.msfPass, "msf-pass", "", "Metasploit RPC password.")
-	fs.BoolVar(&cmd.msfInsecure, "msf-insecure", true, "Skip TLS verification for the Metasploit RPC endpoint (self-signed by default).")
+	cmd.msf.register(fs, "Metasploit RPC endpoint for auto-exploitation, e.g. https://127.0.0.1:55553/api/. Disabled when empty.")
 	fs.StringVar(&cmd.allowedOrigins, "allowed-origins", "",
 		"Comma-separated extra origins (e.g. \"http://hetty.lan:8080\") the admin UI and API accept, for reaching Hetty under a DNS name or from a dev server.")
 	fs.BoolVar(&cmd.insecureNoAuth, "insecure-no-auth", false,
@@ -196,7 +190,7 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 	if w := plaintextExposureWarning(listenHost, cmd.authToken); w != "" {
 		mainLogger.Warn(w)
 	}
-	if w := msfInsecureWarning(cmd.msfURL, cmd.msfInsecure); w != "" {
+	if w := msfInsecureWarning(cmd.msf.url, cmd.msf.insecure); w != "" {
 		mainLogger.Warn(w)
 	}
 
@@ -339,7 +333,11 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 		shodanKey = os.Getenv("SHODAN_API_KEY")
 	}
 	shodanClient := osint.New(shodanKey)
-	msfClient := msf.New(msf.Config{URL: cmd.msfURL, User: cmd.msfUser, Pass: cmd.msfPass, Insecure: cmd.msfInsecure})
+	msfCfg, err := cmd.msf.config()
+	if err != nil {
+		mainLogger.Fatal("Invalid Metasploit settings.", zap.Error(err))
+	}
+	msfClient := msf.New(msfCfg)
 	if msfClient.Enabled() {
 		mainLogger.Info("Metasploit auto-exploitation (NUKE) enabled.")
 	}

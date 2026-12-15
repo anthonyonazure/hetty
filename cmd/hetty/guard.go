@@ -264,7 +264,7 @@ func msfInsecureWarning(msfURL string, insecure bool) string {
 	}
 	return fmt.Sprintf("The Metasploit RPC username and password are sent to %s without certificate verification "+
 		"(--msf-insecure). Anyone on the network path could capture them; use an SSH tunnel to a loopback "+
-		"msfrpcd, or --msf-insecure=false with a trusted certificate.", u.Host)
+		"msfrpcd, or drop --msf-insecure and pass msfrpcd's certificate with --msf-cert.", u.Host)
 }
 
 // splitList splits a comma-separated flag value.
