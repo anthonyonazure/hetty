@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -258,5 +259,64 @@ func TestLargeCompressedBodyPassesThrough(t *testing.T) {
 	}
 	if n := atomic.LoadInt64(&seen); n > maxInspectSize {
 		t.Fatalf("a modifier held %d bytes", n)
+	}
+}
+
+// lengthRewriter shortens a body and rewrites its length the way an extension
+// does (pkg/ext sets ContentLength and the Content-Length header).
+func lengthRewriter(body io.ReadCloser) (io.ReadCloser, int64) {
+	b, _ := io.ReadAll(body)
+	b = b[:len(b)/2]
+	return io.NopCloser(bytes.NewReader(b)), int64(len(b))
+}
+
+// A large body with a known length reaches the other side whole and with its
+// original length, even when a modifier rewrote both for its shortened view.
+func TestLargeKnownLengthBodiesKeepTheirLength(t *testing.T) {
+	withInspectSize(t, 64<<10)
+	size := int(maxInspectSize) * 3
+	want := bytes.Repeat([]byte("0123456789abcdef"), size/16)
+
+	var gotReq []byte
+	var gotReqLength int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReqLength = r.ContentLength
+		gotReq, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Length", strconv.Itoa(len(want)))
+		_, _ = w.Write(want)
+	}))
+	defer upstream.Close()
+
+	p := newTestProxy(t)
+	p.UseRequestModifier(func(next RequestModifyFunc) RequestModifyFunc {
+		return func(req *http.Request) {
+			req.Body, req.ContentLength = lengthRewriter(req.Body)
+			req.Header.Set("Content-Length", strconv.FormatInt(req.ContentLength, 10))
+			next(req)
+		}
+	})
+	p.UseResponseModifier(func(next ResponseModifyFunc) ResponseModifyFunc {
+		return func(res *http.Response) error {
+			res.Body, res.ContentLength = lengthRewriter(res.Body)
+			res.Header.Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
+			return next(res)
+		}
+	})
+
+	req, _ := http.NewRequest(http.MethodPost, upstream.URL+"/upload", bytes.NewReader(want))
+	res, err := proxiedClient(t, p).Do(req)
+	if err != nil {
+		t.Fatalf("request through the proxy failed: %v", err)
+	}
+	got, err := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if err != nil {
+		t.Fatalf("reading the response failed: %v", err)
+	}
+	if gotReqLength != int64(len(want)) || !bytes.Equal(gotReq, want) {
+		t.Errorf("server got a %d-byte body declared as %d bytes, want the original %d bytes", len(gotReq), gotReqLength, len(want))
+	}
+	if res.ContentLength != int64(len(want)) || !bytes.Equal(got, want) {
+		t.Errorf("client got a %d-byte body declared as %d bytes, want the original %d bytes", len(got), res.ContentLength, len(want))
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // offlineTools are the only tools allowed to omit a target argument.
@@ -90,18 +91,37 @@ func TestMCPToolsReachAllowedTargets(t *testing.T) {
 	}
 }
 
-// Tools whose HTTP clients follow redirects must not follow one off the list.
+// No tool follows a redirect off the list. Every network tool is pointed at an
+// allowed server that redirects everything to a host off the list; looping
+// over the registered tools covers tools added later too.
+//
+// recon_subdomains is the one exception: given an allowed domain it queries a
+// public certificate log, which a test must not do. Its HTTP client is the
+// one fingerprint uses, so fingerprint covers it.
 func TestMCPRedirectsStayOnTheList(t *testing.T) {
 	elsewhere, hits := countingServer(t)
 	offList := strings.Replace(elsewhere.URL, "127.0.0.1", "localhost", 1)
+	var bounced int32
 	bouncer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&bounced, 1)
 		http.Redirect(w, r, offList+"/landing", http.StatusTemporaryRedirect)
 	}))
 	defer bouncer.Close()
 
 	srv := buildMCPServer(mustAllow(t, "127.0.0.1"))
-	for tool, arg := range map[string]string{"fingerprint": "url", "graphql_introspect": "endpoint"} {
-		_, _ = callJSON(t, srv, tool, map[string]interface{}{arg: bouncer.URL + "/"})
+	tested := 0
+	for _, tool := range srv.Tools() {
+		if tool.TargetArg == "" || tool.Name == "recon_subdomains" {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		b, _ := json.Marshal(map[string]interface{}{tool.TargetArg: bouncer.URL + "/"})
+		_, _ = srv.CallTool(ctx, tool.Name, b)
+		cancel()
+		tested++
+	}
+	if tested < 7 || atomic.LoadInt32(&bounced) == 0 {
+		t.Fatalf("only %d tools reached the allowed server (%d requests), so the check proved nothing", tested, bounced)
 	}
 	if n := atomic.LoadInt32(hits); n != 0 {
 		t.Fatalf("a redirect took %d request(s) to a host off the list", n)
