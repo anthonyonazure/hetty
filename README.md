@@ -369,10 +369,14 @@ run external tools and change project data, so they are locked down by default:
 - **External tools take only safe extra arguments.** Each tool has a short list
   of flags it accepts. Flags that write files, load scripts, plugins, templates
   or config, or run other programs are refused, and so are targets that start
-  with `-`. The External tools page shows the allowed flags for each tool.
+  with `-`. File paths may not point at hidden files or system folders. The
+  External tools page shows the allowed flags for each tool, and saved
+  workflows and monitors are checked the same way.
+- **No framing by other sites.** Hetty's pages cannot be embedded in another
+  site's page.
 
-To expose Hetty on purpose, for example as a distributed worker, pass
-`--addr 0.0.0.0:8080` and always set `--auth-token`. If you reach it by a DNS
+To expose Hetty on purpose, for example as a distributed worker or in Docker,
+pass `--addr 0.0.0.0:8080` and always set `--auth-token`. If you reach it by a DNS
 name rather than `localhost` or an IP address, add that origin with
 `--allowed-origins`.
 
@@ -383,8 +387,6 @@ traffic through it. That is one more reason to keep the default address.
 
 Read these before you rely on the fork.
 
-- **With `--auth-token` set, collaborator callbacks also need the token**, so
-  blind detection from remote targets does not work in that mode yet.
 - **Young code, one maintainer.** The fork's features were written over three
   days in June 2026. They have unit tests but little real-world use, unlike the
   upstream proxy core.
