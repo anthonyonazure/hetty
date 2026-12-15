@@ -53,10 +53,10 @@ func TestMonitorSnapshotKeyIsSafe(t *testing.T) {
 }
 
 func TestExposureWarnings(t *testing.T) {
-	if plaintextExposureWarning("127.0.0.1", "tok") != "" || plaintextExposureWarning("0.0.0.0", "") != "" {
+	if plaintextExposureWarning("127.0.0.1", "tok", false) != "" || plaintextExposureWarning("0.0.0.0", "", false) != "" {
 		t.Error("plain-HTTP warning fired when nothing is exposed with a token")
 	}
-	if plaintextExposureWarning("0.0.0.0", "tok") == "" || plaintextExposureWarning("", "tok") == "" {
+	if plaintextExposureWarning("0.0.0.0", "tok", false) == "" || plaintextExposureWarning("", "tok", false) == "" {
 		t.Error("no plain-HTTP warning for a network-reachable listener with a token")
 	}
 	if msfInsecureWarning("https://127.0.0.1:55553/api/", true) != "" || msfInsecureWarning("https://10.0.0.5:55553/api/", false) != "" {

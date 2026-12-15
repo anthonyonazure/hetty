@@ -49,6 +49,28 @@ type adminGuard struct {
 	// extraOrigins are origins (scheme://host[:port], normalised) accepted in
 	// the Origin header besides the request's own origin.
 	extraOrigins map[string]bool
+	// requireTLS (--tls) refuses plain-HTTP admin requests from other
+	// machines, so the token and project data never cross the network in
+	// clear. Requests from this machine may still use plain HTTP.
+	requireTLS bool
+}
+
+// certName reports whether the admin interface may present a certificate for
+// name: the names its Host check accepts, minus hetty.proxy (only ever
+// reached through the proxy, which has its own certificates).
+func (g *adminGuard) certName(name string) bool {
+	name = normaliseHostname(name)
+	return name != "" && (net.ParseIP(name) != nil || g.knownHosts[name])
+}
+
+// isLoopbackRemote reports whether a request came from this machine.
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // newAdminGuard builds the guard. listenHost is the host part of --addr (may be
@@ -85,6 +107,14 @@ func (g *adminGuard) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, oobPrefix) {
 			next.ServeHTTP(w, r)
+			return
+		}
+		// Refused before the token is looked at, and before any data is
+		// served. The request itself already crossed the network in clear,
+		// which is why the error points at https.
+		if g.requireTLS && r.TLS == nil && !isLoopbackRemote(r.RemoteAddr) {
+			http.Error(w, "Forbidden: from other machines, this Hetty serves its admin interface over HTTPS only "+
+				"(it was started with --tls). Use https://"+r.Host+"/ instead.", http.StatusForbidden)
 			return
 		}
 		// Other sites may not frame Hetty's pages (clickjacking): a framed
@@ -234,13 +264,13 @@ func checkExposure(listenHost, authToken string, allowNoAuth bool) error {
 // plaintextExposureWarning explains, for a network-reachable listener, that the
 // admin UI, API and token travel unencrypted. Hetty serves plain HTTP, so the
 // token only protects against people who cannot see the traffic.
-func plaintextExposureWarning(listenHost, authToken string) string {
-	if authToken == "" || isLoopbackHost(listenHost) {
+func plaintextExposureWarning(listenHost, authToken string, tlsOn bool) string {
+	if authToken == "" || isLoopbackHost(listenHost) || tlsOn {
 		return ""
 	}
 	return "The admin UI and API are served over plain HTTP: the token and all project data can be read by " +
-		"anyone who can see this network traffic. Reach Hetty through an SSH tunnel or a TLS-terminating proxy, " +
-		"or keep the default loopback address."
+		"anyone who can see this network traffic. Start Hetty with --tls to serve them over HTTPS, reach it " +
+		"through an SSH tunnel, or keep the default loopback address."
 }
 
 // msfInsecureWarning flags Metasploit RPC credentials sent to an address that
