@@ -179,7 +179,7 @@ func TestBrowserCrawlIsolatedFramesCannotReachLocalHosts(t *testing.T) {
 	frameHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&framed, 1)
 		w.Header().Set("Content-Type", "text/html")
-		_, _ = w.Write([]byte(`<html><body><script>setTimeout(function () { location.href = "` + thirdBase + `/escaped"; }, 50);</script></body></html>`))
+		_, _ = w.Write([]byte(`<html><body><script>location.href = "` + thirdBase + `/escaped";</script></body></html>`))
 	}))
 	defer frameHost.Close()
 	frameBase := strings.Replace(frameHost.URL, "127.0.0.1", "localhost", 1)
@@ -196,7 +196,7 @@ func TestBrowserCrawlIsolatedFramesCannotReachLocalHosts(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	res, err := New().Crawl(ctx, target.URL+"/", Options{MaxDepth: 1, MaxPages: 5, WaitMs: 1000, TimeoutMs: 80000, AllowedHosts: []string{"localhost"}})
+	res, err := New().Crawl(ctx, target.URL+"/", Options{MaxDepth: 1, MaxPages: 5, WaitMs: 2500, TimeoutMs: 80000, AllowedHosts: []string{"localhost"}})
 	skipIfNoSandbox(t, err)
 	if err != nil {
 		t.Fatalf("crawl failed: %v", err)

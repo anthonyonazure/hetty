@@ -15,8 +15,10 @@
 // own process, where that check does not reach, so such a frame can still move
 // itself to a public page. That gives a page no more reach than the scripts
 // and images it may already load, links inside frames are never crawled, and
-// the scope proxy still refuses every non-public address. Closing it would mean
-// turning off Chrome's site isolation, a security boundary worth keeping.
+// the scope proxy still refuses every non-public address of a host outside the
+// scope. Closing it would mean either turning off Chrome's site isolation, a
+// security boundary worth keeping, or intercepting each isolated frame on its
+// own, which the browser library in use does not make practical.
 //
 // Chrome must be installed for live crawling; the BFS and URL-handling logic is
 // exercised independently of the browser in tests.
