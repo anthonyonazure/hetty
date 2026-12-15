@@ -20,8 +20,8 @@ func TestDNSServerRecordsLookup(t *testing.T) {
 	defer cancel()
 	go func() { _ = srv.ServeDNS(ctx, conn, net.IPv4(127, 0, 0, 1)) }()
 
-	// Build a minimal A query for "deadbeef.oob.example.com".
-	token := "deadbeef"
+	// Build a minimal A query for an issued token under the domain.
+	token, _ := srv.NewToken()
 	query := buildQuery(token + ".oob.example.com")
 
 	client, err := net.Dial("udp", conn.LocalAddr().String())
@@ -63,7 +63,7 @@ func TestDNSServerRecordsLookup(t *testing.T) {
 	if inter[0].Protocol != "dns" {
 		t.Errorf("protocol = %q, want dns", inter[0].Protocol)
 	}
-	if inter[0].Host != "deadbeef.oob.example.com" {
+	if inter[0].Host != token+".oob.example.com" {
 		t.Errorf("host = %q", inter[0].Host)
 	}
 }

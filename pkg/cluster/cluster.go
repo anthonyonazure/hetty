@@ -69,7 +69,16 @@ type Engine struct {
 
 // New returns a cluster engine.
 func New() *Engine {
-	return &Engine{client: &http.Client{Timeout: 5 * time.Minute}}
+	// Worker calls carry the worker's token in X-Hetty-Token. Go's client
+	// forwards custom headers on redirects, so redirects are not followed:
+	// a worker (or a gateway in front of it) that redirects gets an error
+	// instead of the token being sent somewhere else.
+	return &Engine{client: &http.Client{
+		Timeout: 5 * time.Minute,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}}
 }
 
 // Run distributes targets across workers (round-robin) and runs kind on each,

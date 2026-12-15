@@ -384,7 +384,20 @@ run external tools and change project data, so they are locked down by default:
 To expose Hetty on purpose, for example as a distributed worker, pass
 `--addr 0.0.0.0:8080 --auth-token <token>`. If you reach it by a DNS
 name rather than `localhost` or an IP address, add that origin with
-`--allowed-origins`.
+`--allowed-origins`. Hetty serves plain HTTP, so the token and everything you
+see in the interface cross the network unencrypted; prefer an SSH tunnel or a
+TLS-terminating proxy in front of it. Hetty prints a warning about this at
+startup whenever it listens on a network address.
+
+Hetty also keeps its own outbound connections honest:
+
+- Monitoring alerts and secure WebSocket connections through the proxy
+  verify the server's certificate.
+- Distributed workers' tokens are never sent on to a redirected address.
+- The crawler does not follow redirects outside the crawl's scope, and
+  Crawl & Scan (which attacks what it crawls) always stays on the target's
+  host unless you list other hosts.
+- Reports and snapshots saved to a local folder stay inside that folder.
 
 The proxy port itself has no login, by design: anyone who can reach it can send
 traffic through it. That is one more reason to keep the default address.
@@ -412,6 +425,19 @@ Read these before you rely on the fork.
 - **The crawler follows links but does not submit forms.** Inputs that only
   appear behind a form are tested when you proxy or scan a request that uses
   them.
+- **The JavaScript crawler and screenshots run a real Chrome.** A page they
+  load can make Chrome request other addresses, including ones on your
+  network, and the crawl scope does not stop those requests. Use them only on
+  targets you are allowed to test.
+- **The proxy holds each response in memory.** Very large downloads through the
+  proxy use several times their size in memory while they pass through (a
+  300 MB download peaked at about 1.6 GB in testing). Compressed responses that would
+  inflate past 32 MB are passed through without being decoded, and the request
+  log keeps at most the first 32 MB of any body.
+- **AI agents using `hetty mcp` choose their own targets.** The MCP tools scan
+  whatever URL the agent asks for, with no engagement scope. If scanned
+  content steers the agent, it can point Hetty at other hosts, including ones
+  on your network.
 - **The Dashboard and asset graph do not see proxy or scanner results.** They
   are filled by recon tools, sweeps, monitors and workflows, so after a manual
   testing session the dashboard stays empty.

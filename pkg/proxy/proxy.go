@@ -39,6 +39,10 @@ type Proxy struct {
 	resModifiers []ResponseModifyMiddleware
 
 	wsLogger WebSocketLogger
+
+	// wsRootCAs verifies secure WebSocket upstreams; nil means the system
+	// roots, like ordinary proxied HTTPS. Set only by tests.
+	wsRootCAs *x509.CertPool
 }
 
 type Config struct {

@@ -231,6 +231,42 @@ func checkExposure(listenHost, authToken string, allowNoAuth bool) error {
 		"and tools. Set --auth-token, or pass --insecure-no-auth if you really want an open instance", shown)
 }
 
+// plaintextExposureWarning explains, for a network-reachable listener, that the
+// admin UI, API and token travel unencrypted. Hetty serves plain HTTP, so the
+// token only protects against people who cannot see the traffic.
+func plaintextExposureWarning(listenHost, authToken string) string {
+	if authToken == "" || isLoopbackHost(listenHost) {
+		return ""
+	}
+	return "The admin UI and API are served over plain HTTP: the token and all project data can be read by " +
+		"anyone who can see this network traffic. Reach Hetty through an SSH tunnel or a TLS-terminating proxy, " +
+		"or keep the default loopback address."
+}
+
+// msfInsecureWarning flags Metasploit RPC credentials sent to an address that
+// is not on this machine either unencrypted (http://) or without certificate
+// verification (--msf-insecure).
+func msfInsecureWarning(msfURL string, insecure bool) string {
+	if msfURL == "" {
+		return ""
+	}
+	u, err := url.Parse(msfURL)
+	if err != nil || isLoopbackHost(u.Hostname()) {
+		return ""
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return fmt.Sprintf("The Metasploit RPC username and password are sent to %s over plain HTTP. Anyone on "+
+			"the network path could read them; use an SSH tunnel to a loopback msfrpcd, or https with a trusted "+
+			"certificate.", u.Host)
+	}
+	if !insecure {
+		return ""
+	}
+	return fmt.Sprintf("The Metasploit RPC username and password are sent to %s without certificate verification "+
+		"(--msf-insecure). Anyone on the network path could capture them; use an SSH tunnel to a loopback "+
+		"msfrpcd, or --msf-insecure=false with a trusted certificate.", u.Host)
+}
+
 // splitList splits a comma-separated flag value.
 func splitList(s string) []string {
 	var out []string

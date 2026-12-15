@@ -565,7 +565,11 @@ func (a *restAPI) handleCollabInteractions(w http.ResponseWriter, r *http.Reques
 
 func optsOrDefault(o spider.Options) spider.Options {
 	if o.MaxPages == 0 && o.MaxDepth == 0 {
-		return spider.DefaultOptions()
+		// No limits given: use the defaults, but keep an explicit host list,
+		// which would otherwise be silently replaced by same-host scope.
+		d := spider.DefaultOptions()
+		d.AllowedHosts = o.AllowedHosts
+		return d
 	}
 	if o.MaxPages <= 0 {
 		o.MaxPages = 100
@@ -622,7 +626,15 @@ func (a *restAPI) handleScannerCrawlScan(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	crawl, err := a.spider.Crawl(r.Context(), body.Seed, optsOrDefault(body.Options))
+	// Everything this crawl finds is then actively scanned, so it must stay
+	// on the target: same host only unless the caller names the hosts. The
+	// Scanner page sends only page and depth limits, which left the scope
+	// open, so a link or redirect to another site would have been attacked.
+	opts := optsOrDefault(body.Options)
+	if len(opts.AllowedHosts) == 0 {
+		opts.SameHostOnly = true
+	}
+	crawl, err := a.spider.Crawl(r.Context(), body.Seed, opts)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

@@ -132,8 +132,41 @@ func mpDecode(data []byte) (interface{}, error) {
 }
 
 type decoder struct {
-	data []byte
-	pos  int
+	data  []byte
+	pos   int
+	depth int
+}
+
+// maxDepth bounds collection nesting. Metasploit RPC replies are a few levels
+// deep; a hostile or impersonated endpoint could otherwise nest deeply enough
+// to exhaust the goroutine stack.
+const maxDepth = 64
+
+// enter checks that a collection claiming n entries, each at least minBytes
+// long, fits in the remaining input and is not nested too deeply, so obviously
+// truncated replies fail at once. Lengths come from the input, so they are
+// checked before anything is allocated.
+func (d *decoder) enter(n, minBytes int) error {
+	if n < 0 || n > (len(d.data)-d.pos)/minBytes {
+		return fmt.Errorf("msgpack: collection of %d entries exceeds the remaining data", n)
+	}
+	if d.depth >= maxDepth {
+		return fmt.Errorf("msgpack: nesting deeper than %d levels", maxDepth)
+	}
+	d.depth++
+	return nil
+}
+
+// initialCap is how much space to reserve up front for a collection; the
+// rest grows as entries are actually decoded. Nested collections can each
+// claim the same remaining input, so reserving the full claimed size at every
+// level would multiply memory use; reserving at most 1024 entries keeps it
+// proportional to what is actually decoded.
+func initialCap(n int) int {
+	if n > 1024 {
+		return 1024
+	}
+	return n
 }
 
 func (d *decoder) readByte() (byte, error) {
@@ -315,19 +348,27 @@ func (d *decoder) readSint(n int) (interface{}, error) {
 }
 
 func (d *decoder) readArray(n int) (interface{}, error) {
-	out := make([]interface{}, n)
+	if err := d.enter(n, 1); err != nil {
+		return nil, err
+	}
+	defer func() { d.depth-- }()
+	out := make([]interface{}, 0, initialCap(n))
 	for i := 0; i < n; i++ {
 		v, err := d.value()
 		if err != nil {
 			return nil, err
 		}
-		out[i] = v
+		out = append(out, v)
 	}
 	return out, nil
 }
 
 func (d *decoder) readMap(n int) (interface{}, error) {
-	out := make(map[string]interface{}, n)
+	if err := d.enter(n, 2); err != nil {
+		return nil, err
+	}
+	defer func() { d.depth-- }()
+	out := make(map[string]interface{}, initialCap(n))
 	for i := 0; i < n; i++ {
 		k, err := d.value()
 		if err != nil {

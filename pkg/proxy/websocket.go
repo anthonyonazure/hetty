@@ -42,14 +42,16 @@ const maxWSFrame = 64 << 20 // 64 MiB payload cap
 func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	useTLS := r.TLS != nil
 	host := r.Host
-	dialAddr := host
-	if !strings.Contains(host, ":") {
+	// Split host and port structurally so IPv6 literals ("[::1]:8443") work.
+	hostname, port, err := net.SplitHostPort(host)
+	if err != nil {
+		hostname = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+		port = "80"
 		if useTLS {
-			dialAddr = host + ":443"
-		} else {
-			dialAddr = host + ":80"
+			port = "443"
 		}
 	}
+	dialAddr := net.JoinHostPort(hostname, port)
 
 	scheme := "ws"
 	if useTLS {
@@ -59,15 +61,13 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	// Dial the target.
 	var serverConn net.Conn
-	var err error
 	dialer := &net.Dialer{Timeout: 30 * time.Second}
 	if useTLS {
-		serverName := host
-		if i := strings.IndexByte(serverName, ':'); i >= 0 {
-			serverName = serverName[:i]
-		}
-		//nolint:gosec
-		serverConn, err = tls.DialWithDialer(dialer, "tcp", dialAddr, &tls.Config{ServerName: serverName, InsecureSkipVerify: true})
+		serverName := hostname
+		// Verify the upstream certificate, as the proxy does for ordinary
+		// HTTPS: the upgrade request carries the browser's cookies and
+		// authorization headers.
+		serverConn, err = tls.DialWithDialer(dialer, "tcp", dialAddr, &tls.Config{ServerName: serverName, RootCAs: p.wsRootCAs, MinVersion: tls.VersionTLS12})
 	} else {
 		serverConn, err = dialer.Dial("tcp", dialAddr)
 	}

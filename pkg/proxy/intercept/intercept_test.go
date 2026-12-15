@@ -61,19 +61,26 @@ func TestRequestModifier(t *testing.T) {
 		*req = *req.WithContext(proxy.WithRequestID(req.Context(), reqID))
 
 		next := func(req *http.Request) {}
-		go svc.RequestModifier(next)(req)
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			svc.RequestModifier(next)(req)
+		}()
 
-		// Wait shortly, to allow the req modifier goroutine to add `req` to the
-		// array of intercepted reqs.
-		time.Sleep(10 * time.Millisecond)
+		// Wait until the modifier goroutine has registered `req`, then cancel
+		// and wait for it to finish, so the outcome does not depend on timing.
+		waitForIntercepted(t, svc, reqID)
 		cancel()
+		waitFinished(t, finished)
 
 		modReq := req.Clone(req.Context())
 		modReq.Header.Set("X-Foo", "bar")
 
+		// A finished, cancelled request has been removed. (The "done" branch,
+		// for a request still registered, is covered in intercept_internal_test.go.)
 		err := svc.ModifyRequest(reqID, modReq, nil)
-		if !errors.Is(err, intercept.ErrRequestDone) {
-			t.Fatalf("expected `intercept.ErrRequestDone`, got: %v", err)
+		if !errors.Is(err, intercept.ErrRequestNotFound) {
+			t.Fatalf("expected `intercept.ErrRequestNotFound`, got: %v", err)
 		}
 	})
 
@@ -112,7 +119,7 @@ func TestRequestModifier(t *testing.T) {
 
 		// Wait shortly, to allow the req modifier goroutine to add `req` to the
 		// array of intercepted reqs.
-		time.Sleep(10 * time.Millisecond)
+		waitForIntercepted(t, svc, reqID)
 
 		err := svc.ModifyRequest(reqID, modReq, nil)
 		if err != nil {
@@ -186,21 +193,22 @@ func TestResponseModifier(t *testing.T) {
 			modErr = svc.ResponseModifier(next)(res)
 		}()
 
-		// Wait shortly, to allow the res modifier goroutine to add `res` to the
-		// array of intercepted responses.
-		time.Sleep(10 * time.Millisecond)
+		// Wait until the modifier goroutine has registered `res`, then cancel
+		// and wait for it to finish, so the outcome does not depend on timing.
+		waitForIntercepted(t, svc, reqID)
 		cancel()
+		wg.Wait()
 
 		modRes := *res
 		modRes.Header = make(http.Header)
 		modRes.Header.Set("X-Foo", "bar")
 
+		// A finished, cancelled response has been removed. (The "done" branch
+		// is covered in intercept_internal_test.go.)
 		err := svc.ModifyResponse(reqID, &modRes)
-		if !errors.Is(err, intercept.ErrRequestDone) {
-			t.Fatalf("expected `intercept.ErrRequestDone`, got: %v", err)
+		if !errors.Is(err, intercept.ErrRequestNotFound) {
+			t.Fatalf("expected `intercept.ErrRequestNotFound`, got: %v", err)
 		}
-
-		wg.Wait()
 
 		if !errors.Is(modErr, context.Canceled) {
 			t.Fatalf("expected `context.Canceled`, got: %v", modErr)
@@ -251,7 +259,7 @@ func TestResponseModifier(t *testing.T) {
 
 		// Wait shortly, to allow the res modifier goroutine to add `req` to the
 		// array of intercepted reqs.
-		time.Sleep(10 * time.Millisecond)
+		waitForIntercepted(t, svc, reqID)
 
 		err := svc.ModifyResponse(reqID, &modRes)
 		if err != nil {
@@ -268,4 +276,30 @@ func TestResponseModifier(t *testing.T) {
 			t.Fatalf("incorrect modified request header value (expected: %v, got: %v)", exp, gotHeader)
 		}
 	})
+}
+
+// waitFinished waits for a modifier goroutine to return.
+func waitFinished(t *testing.T, finished <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("modifier goroutine did not finish within 2s")
+	}
+}
+
+// waitForIntercepted waits until the modifier goroutine has registered id. A
+// fixed 10 ms sleep made these tests fail about 3% of the time under load.
+func waitForIntercepted(t *testing.T, svc *intercept.Service, id ulid.ULID) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := svc.ItemByID(id); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("request %s was not intercepted within 2s", id)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }

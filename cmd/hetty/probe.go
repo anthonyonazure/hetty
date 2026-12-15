@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -281,6 +283,38 @@ func (p *platform) webscanText(ctx context.Context, url string) string {
 }
 
 // sendAlert posts a change notification to a webhook (Slack-compatible {"text"}).
+// monitorSnapshotKey names a monitor's auto-saved snapshot. The schedule's
+// name (which may be derived from its target URL) is reduced to safe
+// characters and capped in length, and prefixed with a short hash of the
+// schedule ID, so the folder name is bounded, cannot leave the save
+// destination, and stays distinct for schedules whose names look alike.
+func monitorSnapshotKey(s monitor.Schedule, now time.Time) string {
+	name := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			return r
+		}
+		return '_'
+	}, s.Name)
+	if len(name) > 64 {
+		name = name[:64]
+	}
+	sum := sha256.Sum256([]byte(s.ID))
+	id := hex.EncodeToString(sum[:6])
+	return fmt.Sprintf("hetty/monitor/%s-%s/%s.json", id, name, now.UTC().Format("20060102T150405Z"))
+}
+
+// alertHTTPClient delivers monitoring alerts. Unlike the probing client it
+// verifies certificates: webhook URLs often carry a secret, and alerts describe
+// what was found. It does not follow redirects, so an alert cannot be bounced
+// to another address or downgraded to plain HTTP.
+var alertHTTPClient = &http.Client{
+	Timeout: 15 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 func sendAlert(s monitor.Schedule, d monitor.Diff) {
 	var msg strings.Builder
 	fmt.Fprintf(&msg, "🛰️ hetty monitor — %s (%s)\n", s.Name, s.Target)
@@ -296,7 +330,7 @@ func sendAlert(s monitor.Schedule, d monitor.Diff) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if resp, err := asmHTTPClient.Do(req); err == nil {
+	if resp, err := alertHTTPClient.Do(req); err == nil {
 		resp.Body.Close()
 	}
 }

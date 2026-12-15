@@ -193,6 +193,12 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 	if cmd.insecureNoAuth && cmd.authToken == "" && !isLoopbackHost(listenHost) {
 		mainLogger.Warn(fmt.Sprintf("Hetty is reachable on %v without a token (--insecure-no-auth).", cmd.addr))
 	}
+	if w := plaintextExposureWarning(listenHost, cmd.authToken); w != "" {
+		mainLogger.Warn(w)
+	}
+	if w := msfInsecureWarning(cmd.msfURL, cmd.msfInsecure); w != "" {
+		mainLogger.Warn(w)
+	}
 
 	url := fmt.Sprintf("http://%v:%v", listenHost, listenPort)
 	if listenHost == "" || listenHost == "0.0.0.0" || listenHost == "127.0.0.1" || listenHost == "::1" {
@@ -518,7 +524,7 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 		if !ok {
 			return
 		}
-		key := fmt.Sprintf("hetty/monitor/%s/%s.json", s.Name, time.Now().UTC().Format("20060102T150405Z"))
+		key := monitorSnapshotKey(s, time.Now())
 		if _, err := vault.Save(context.Background(), dest.Config, key, snapshot, "application/json"); err != nil {
 			mainLogger.Warn("Monitor auto-save failed.", zap.Error(err))
 		}

@@ -142,12 +142,19 @@ func TestResponseModifier(t *testing.T) {
 	}
 
 	t.Run("request log was stored in repository", func(t *testing.T) {
-		// Dirty (but simple) wait for other goroutine to finish calling repository.
-		time.Sleep(10 * time.Millisecond)
-
-		got, err := svc.FindRequestLogByID(context.Background(), reqLogID)
-		if err != nil {
-			t.Fatalf("failed to find request by id: %v", err)
+		// The response is stored by another goroutine; wait until it is there
+		// (a fixed short sleep made this test flaky under load).
+		var got reqlog.RequestLog
+		var err error
+		for deadline := time.Now().Add(2 * time.Second); ; {
+			got, err = svc.FindRequestLogByID(context.Background(), reqLogID)
+			if err == nil && got.Response != nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("response log not stored within 2s (err: %v)", err)
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 
 		t.Run("ran next modifier first, before calling repository", func(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -88,11 +89,37 @@ func New(cfg Config) (Backend, error) {
 
 // Save is a convenience that builds the backend and stores data in one call.
 func Save(ctx context.Context, cfg Config, key string, data []byte, contentType string) (string, error) {
+	if err := CheckKey(key); err != nil {
+		return "", err
+	}
 	b, err := New(cfg)
 	if err != nil {
 		return "", err
 	}
 	return b.Put(ctx, key, data, contentType)
+}
+
+// CheckKey refuses save keys that could leave a destination: absolute paths,
+// ".." segments, backslashes and control characters. Keys are slash-separated
+// relative names such as "hetty/monitor/name/20260101T000000Z.json".
+func CheckKey(key string) error {
+	if key == "" {
+		return fmt.Errorf("vault: empty key")
+	}
+	if strings.HasPrefix(key, "/") || strings.Contains(key, "\\") {
+		return fmt.Errorf("vault: key %q must be a relative path using forward slashes", key)
+	}
+	for _, part := range strings.Split(key, "/") {
+		if part == ".." {
+			return fmt.Errorf("vault: key %q must not contain \"..\"", key)
+		}
+	}
+	for _, r := range key {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("vault: key contains a control character")
+		}
+	}
+	return nil
 }
 
 // --- Local / network-share backend ----------------------------------------
@@ -102,16 +129,30 @@ type localBackend struct{ dir string }
 func (b *localBackend) Kind() string { return "local" }
 
 func (b *localBackend) Put(_ context.Context, key string, data []byte, _ string) (string, error) {
-	// key may contain forward slashes — map to subdirectories under dir.
-	clean := filepath.FromSlash(key)
-	full := filepath.Join(b.dir, clean)
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+	if err := CheckKey(key); err != nil {
+		return "", err
+	}
+	// key may contain forward slashes — map to subdirectories under dir. All
+	// file operations go through an os.Root opened on dir, which refuses any
+	// path (including one through a symlink) that would leave the folder.
+	rel := filepath.Clean(filepath.FromSlash(key))
+	if err := os.MkdirAll(b.dir, 0o755); err != nil {
 		return "", fmt.Errorf("vault(local): mkdir: %w", err)
 	}
-	if err := os.WriteFile(full, data, 0o644); err != nil {
+	root, err := os.OpenRoot(b.dir)
+	if err != nil {
+		return "", fmt.Errorf("vault(local): open %s: %w", b.dir, err)
+	}
+	defer root.Close()
+	if dir := filepath.Dir(rel); dir != "." {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return "", fmt.Errorf("vault(local): mkdir: %w", err)
+		}
+	}
+	if err := root.WriteFile(rel, data, 0o644); err != nil {
 		return "", fmt.Errorf("vault(local): write: %w", err)
 	}
-	return full, nil
+	return filepath.Join(b.dir, rel), nil
 }
 
 // --- Named destination store (persisted) -----------------------------------
