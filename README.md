@@ -282,6 +282,7 @@ the fork's options. The full set:
 | `--addr` | Address to listen on (default `127.0.0.1:8080`, this machine only; `:8080` means every interface) |
 | `--auth-token` | Require this token for the web interface and API (HTTP Basic password, `Authorization: Bearer`, or `X-Hetty-Token`) |
 | `--insecure-no-auth` | Allow listening on a network-reachable address without `--auth-token` (Hetty refuses by default) |
+| `--tls` | Also serve the web interface and API over HTTPS on the same port, with a certificate from Hetty's own root certificate; other machines must then use HTTPS (see [Security model](#security-model)) |
 | `--allowed-origins` | Comma-separated extra origins the web interface and API accept, such as `http://hetty.lab.example:8080`, for reaching Hetty by a DNS name or through a reverse proxy |
 | `--cert`, `--key`, `--db` | Root certificate, key and database paths (default under `~/.hetty/`) |
 | `--chrome` | Launch Chrome configured to use the proxy |
@@ -290,7 +291,10 @@ the fork's options. The full set:
 | `--dns-addr`, `--dns-domain` | Run the DNS collaborator for a domain delegated to Hetty |
 | `--ai-key`, `--ai-model` | Enable the AI analyst (falls back to `ANTHROPIC_API_KEY`) |
 | `--shodan-key` | Enable Shodan lookups (falls back to `SHODAN_API_KEY`) |
-| `--msf-url`, `--msf-user`, `--msf-pass`, `--msf-insecure` | Connect to a Metasploit RPC server for `nuke` sweeps |
+| `--msf-url`, `--msf-user`, `--msf-pass` | Connect to a Metasploit RPC server for `nuke` sweeps |
+| `--msf-cert` | Trust this certificate for the Metasploit RPC server: msfrpcd's own (trusted exactly as presented) or the authority that signed it |
+| `--msf-insecure` | Skip the Metasploit certificate check (off by default) |
+| `--ext-allowed-hosts` | Hosts extensions may send requests to, besides the one they are handling and the project scope (see [Limits](#limits)) |
 | `--verbose`, `--json` | Verbose logs, or logs as JSON |
 | `--version` | Print the version |
 
@@ -400,10 +404,24 @@ run external tools and change project data, so they are locked down by default:
 To expose Hetty on purpose, for example as a distributed worker, pass
 `--addr 0.0.0.0:8080 --auth-token <token>`. If you reach it by a DNS
 name rather than `localhost` or an IP address, add that origin with
-`--allowed-origins`. Hetty serves plain HTTP, so the token and everything you
-see in the interface cross the network unencrypted; prefer an SSH tunnel or a
-TLS-terminating proxy in front of it. Hetty prints a warning about this at
-startup whenever it listens on a network address.
+`--allowed-origins`. Add `--tls` so the token and everything you see in the
+interface cross the network encrypted:
+
+- Hetty then also serves HTTPS on the same port, so the proxy keeps working
+  for browsers and tools already pointed at it.
+- The certificate is signed by Hetty's own root certificate. A browser that
+  trusts it (`hetty cert install`) shows no warning for
+  `https://localhost:8080` or the address Hetty listens on.
+- Other machines must use `https://`. Their plain-HTTP requests to the
+  interface and API are refused before the token is checked. This machine,
+  collaborator callbacks and proxied traffic are not affected.
+- Distributed workers started with `--tls` are reached at their `https://`
+  address. The machine that coordinates them must trust each worker's root
+  certificate, since each Hetty has its own.
+
+Without `--tls`, Hetty prints a warning at startup whenever it listens on a
+network address with a token, because the token would cross the network
+unencrypted.
 
 Hetty also keeps its own outbound connections honest:
 
@@ -423,6 +441,16 @@ Hetty also keeps its own outbound connections honest:
   blocked.
 - `hetty mcp` tools only reach the targets you list (see
   [Command line](#command-line)).
+- The Metasploit RPC connection checks the server's certificate. msfrpcd makes
+  itself a self-signed certificate, so either pass it with `--msf-cert`, or
+  run msfrpcd on this machine without SSL (`-S`) and use
+  `http://127.0.0.1:55553/api/`, which never leaves the machine.
+  `--msf-insecure` skips the check, and Hetty warns when that sends the
+  password to another machine.
+- Extensions send requests (`hetty.send`) only to the host of the request
+  they are handling, hosts in the project scope, and hosts you list with
+  `--ext-allowed-hosts`. Redirects are checked the same way, and Hetty's own
+  address is never reachable from an extension.
 - Reports and snapshots saved to a local folder stay inside that folder.
 
 The proxy port itself has no login, by design: anyone who can reach it can send
@@ -473,6 +501,23 @@ Read these before you rely on the fork.
   and 16 MB of message text, shortens any single message over 64 KB (marked
   as truncated), and keeps at most 1,000 connections, forgetting closed ones
   (oldest first) before open ones.
+- **Extensions run under limits, and a hard memory cap is not one of them.**
+  Loading an extension gets 5 seconds, and each later call into it (a hook, a
+  check, an action, a payload function) gets 2 seconds, with a call depth of
+  1,000. An extension that goes
+  over, or whose call grows Hetty's memory by more than 256 MB, is stopped
+  until you reload extensions; a hook stopped part way changes nothing.
+  Built-ins that make a big string or array in one step (`repeat`,
+  `padStart`, `padEnd`, `join`, `fill`) refuse results over 16 MB, and each
+  extension's store holds at most 4 MB. The JavaScript engine has no memory
+  limit of its own, so the memory check is approximate: it watches Hetty as a
+  whole, and other one-step built-ins (a large typed array, say) can still
+  allocate before the extension is stopped. Install only extensions you trust.
+- **The site map is capped.** It keeps up to 2,000 hosts, 100,000 paths and
+  32 MB of text, 32 path levels deep, with at most 50 values per list
+  (parameters, methods, statuses). Past a limit, new entries are not recorded
+  and the API marks the map as truncated; what is already there keeps
+  counting. Use project scope to keep it to the hosts you care about.
 - **The Dashboard and asset graph do not see proxy or scanner results.** They
   are filled by recon tools, sweeps, monitors and workflows, so after a manual
   testing session the dashboard stays empty.
