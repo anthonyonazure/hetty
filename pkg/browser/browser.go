@@ -10,7 +10,13 @@
 // scope in two ways. Its only route out is a local scope proxy (pkg/scopeproxy)
 // that reaches other hosts only at public internet addresses, for assets such
 // as CDN scripts. And page navigations (top level, frames and redirects) to
-// hosts outside the scope are refused.
+// hosts outside the scope are refused. One gap is left on purpose: when the
+// scope has several hosts, Chrome may run a frame from another of them in its
+// own process, where that check does not reach, so such a frame can still move
+// itself to a public page. That gives a page no more reach than the scripts
+// and images it may already load, links inside frames are never crawled, and
+// the scope proxy still refuses every non-public address. Closing it would mean
+// turning off Chrome's site isolation, a security boundary worth keeping.
 //
 // Chrome must be installed for live crawling; the BFS and URL-handling logic is
 // exercised independently of the browser in tests.
@@ -123,11 +129,7 @@ func (c *Crawler) Crawl(ctx context.Context, seed string, opts Options) (Result,
 	defer guard.Close()
 
 	execOpts := append(chromedp.DefaultExecAllocatorOptions[:],
-		chromedp.NoFirstRun, chromedp.NoDefaultBrowserCheck, chromedp.IgnoreCertErrors,
-		// Keep every frame in the page's own process, where the navigation
-		// check below sees it. A cross-site frame would otherwise run as a
-		// separate target that the check does not cover.
-		chromedp.Flag("disable-site-isolation-trials", true))
+		chromedp.NoFirstRun, chromedp.NoDefaultBrowserCheck, chromedp.IgnoreCertErrors)
 	allocCtx, cancelAlloc := chromedp.NewExecAllocator(ctx, append(execOpts, guard.ChromeOptions()...)...)
 	defer cancelAlloc()
 

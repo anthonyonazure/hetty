@@ -453,8 +453,10 @@ Read these before you rely on the fork.
   them.
 - **The JavaScript crawler and screenshots run a real Chrome.** A page they
   load can still send requests to public internet hosts, as any browser would.
-  Only page loads are held to the crawl's hosts. Use them only on targets you
-  are allowed to test.
+  Only page loads are held to the crawl's hosts, and when you list several
+  hosts, a frame from one of them can still move itself to a public page
+  (Chrome runs it apart from the page, out of reach of that check; links in
+  frames are never crawled). Use them only on targets you are allowed to test.
 - **Bodies over 32 MiB stream through the proxy instead of being inspected.**
   Hetty holds at most the first 32 MiB of a request or response for the
   request log, intercept, match and replace, extensions, the scanner and the

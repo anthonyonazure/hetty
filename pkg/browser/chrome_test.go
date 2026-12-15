@@ -80,6 +80,7 @@ func targetSite(t *testing.T, other string) *httptest.Server {
 <a href="/next">next</a> <a href="/redirect">redirect</a> <a href="/jsnav">jsnav</a>
 <a href="` + other + `/linked">other site</a>
 <iframe src="` + other + `/frame"></iframe>
+<script>window.open("` + other + `/popup");</script>
 </body></html>`))
 		case "/next":
 			_, _ = w.Write([]byte(`<html><head><title>next</title></head><body>in scope</body></html>`))
@@ -144,7 +145,7 @@ func TestBrowserCrawlRefusesNavigationsOffScope(t *testing.T) {
 	if !strings.Contains(got, "/asset.js") {
 		t.Fatalf("the asset from another host did not load, so this run proved nothing: %q", got)
 	}
-	for _, path := range []string{"/linked", "/frame", "/redirected", "/navigated", "/deeper"} {
+	for _, path := range []string{"/linked", "/frame", "/redirected", "/navigated", "/deeper", "/popup"} {
 		if strings.Contains(got, path) {
 			t.Errorf("the browser navigated off the scope to %s (other site saw %q)", path, got)
 		}
@@ -156,10 +157,11 @@ func TestBrowserCrawlRefusesNavigationsOffScope(t *testing.T) {
 	}
 }
 
-// A frame from another in-scope host is cross-site, so Chrome runs it in its
-// own process (site isolation). Navigations it starts toward a host outside
-// the scope are refused too.
-func TestBrowserCrawlRefusesNavigationsFromIsolatedFrames(t *testing.T) {
+// A frame from another in-scope host is cross-site, so Chrome may run it in its
+// own process, out of reach of the navigation check. The address policy still
+// holds there: when the frame moves itself to a local host outside the scope,
+// the attempt is refused and reported.
+func TestBrowserCrawlIsolatedFramesCannotReachLocalHosts(t *testing.T) {
 	needChrome(t)
 	ln6, err := net.Listen("tcp", "[::1]:0")
 	if err != nil {
@@ -192,11 +194,9 @@ func TestBrowserCrawlRefusesNavigationsFromIsolatedFrames(t *testing.T) {
 	}))
 	defer target.Close()
 
-	c := New()
-	c.allowAddr = func(net.IP) bool { return true }
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	res, err := c.Crawl(ctx, target.URL+"/", Options{MaxDepth: 1, MaxPages: 5, WaitMs: 1000, TimeoutMs: 80000, AllowedHosts: []string{"localhost"}})
+	res, err := New().Crawl(ctx, target.URL+"/", Options{MaxDepth: 1, MaxPages: 5, WaitMs: 1000, TimeoutMs: 80000, AllowedHosts: []string{"localhost"}})
 	skipIfNoSandbox(t, err)
 	if err != nil {
 		t.Fatalf("crawl failed: %v", err)
@@ -204,8 +204,11 @@ func TestBrowserCrawlRefusesNavigationsFromIsolatedFrames(t *testing.T) {
 	if atomic.LoadInt32(&framed) == 0 {
 		t.Fatalf("the in-scope frame never loaded, so this proved nothing: %+v", res.Pages)
 	}
+	if !strings.Contains(strings.Join(res.Blocked, " "), ln6.Addr().String()) {
+		t.Fatalf("the frame's move to the third host was never attempted and refused, so this proved nothing: blocked %v", res.Blocked)
+	}
 	if n := atomic.LoadInt32(&escaped); n != 0 {
-		t.Fatalf("a cross-site frame navigated off the scope (%d request(s) reached the third host)", n)
+		t.Fatalf("a frame reached a local host outside the scope (%d request(s))", n)
 	}
 }
 
