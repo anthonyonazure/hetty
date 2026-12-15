@@ -52,8 +52,21 @@ type Extension struct {
 	// until extensions are reloaded.
 	stopped string
 	// publish holds registrations other parts of Hetty can call at any time
-	// (Intruder payload functions), made only once loading has succeeded.
+	// (Intruder payload functions) made during loading; they are handed over
+	// once loading has succeeded. After that, registrations take effect at
+	// once. Both are guarded by mu.
 	publish []func()
+	loaded  bool
+}
+
+// register hands a registration over now if the extension has loaded, or
+// once it has. The caller holds ext.mu.
+func (ext *Extension) register(fn func()) {
+	if ext.loaded {
+		fn()
+		return
+	}
+	ext.publish = append(ext.publish, fn)
 }
 
 // isInterrupted reports whether err is a call stopped by a limit.
@@ -617,8 +630,8 @@ func (ext *Extension) registerPayloadProcessor(e *Engine, call goja.FunctionCall
 		})
 		return out, err
 	}
-	// Published only once the extension has loaded (see load).
-	ext.publish = append(ext.publish, func() { e.intruder.RegisterProcessor(fullID, process) })
+	// Handed to Intruder only once the extension has loaded (see load).
+	ext.register(func() { e.intruder.RegisterProcessor(fullID, process) })
 }
 
 func (ext *Extension) registerPayloadGenerator(e *Engine, call goja.FunctionCall) {
@@ -650,8 +663,8 @@ func (ext *Extension) registerPayloadGenerator(e *Engine, call goja.FunctionCall
 		})
 		return out, err
 	}
-	// Published only once the extension has loaded (see load).
-	ext.publish = append(ext.publish, func() { e.intruder.RegisterGenerator(fullID, generate) })
+	// Handed to Intruder only once the extension has loaded (see load).
+	ext.register(func() { e.intruder.RegisterGenerator(fullID, generate) })
 }
 
 func (ext *Extension) runAction(a extAction, req ActionRequest) (res ActionResult, err error) {

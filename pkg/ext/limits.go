@@ -7,7 +7,6 @@ import (
 	"math"
 	"runtime/metrics"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -163,9 +162,11 @@ func inertError(v interface{}) (err error) {
 //
 // Each reads its inputs exactly once, so a value that changes between reads
 // (a getter, a toString) cannot pass the check at one size and run at another.
-// repeat, padStart and padEnd convert their inputs to plain values, check, and
-// hand those to the original; join and fill are done here, counting the real
-// result as they go.
+// Strings stay JavaScript strings throughout (a trip through Go would alter
+// unpaired surrogates). repeat, padStart and padEnd convert their inputs once,
+// check, and hand those to the original; join and fill are done here,
+// counting the real result before adding to it. Sizes are in UTF-16 code
+// units, as JavaScript counts them.
 func limitBuiltins(vm *goja.Runtime) {
 	tooBig := func(name string) {
 		panic(vm.NewTypeError(fmt.Sprintf("%s: the result would be over %d, the extension size limit", name, maxBuiltResult)))
@@ -174,26 +175,35 @@ func limitBuiltins(vm *goja.Runtime) {
 	proto := func(name string) *goja.Object {
 		return vm.Get(name).ToObject(vm).Get("prototype").ToObject(vm)
 	}
-	thisString := func(name string, this goja.Value) string {
+	jsString := func(v goja.Value) goja.String {
+		if s, ok := v.ToString().(goja.String); ok {
+			return s
+		}
+		return vm.ToValue(v.String()).(goja.String)
+	}
+	thisString := func(name string, this goja.Value) goja.String {
 		if goja.IsUndefined(this) || goja.IsNull(this) {
 			panic(vm.NewTypeError("String.prototype." + name + " called on null or undefined"))
 		}
-		return this.String()
+		return jsString(this)
+	}
+	call := func(orig goja.Callable, this goja.Value, args ...goja.Value) goja.Value {
+		v, err := orig(this, args...)
+		if err != nil {
+			panic(err)
+		}
+		return v
 	}
 
 	str := proto("String")
 	if orig, ok := goja.AssertFunction(str.Get("repeat")); ok {
-		_ = str.Set("repeat", func(call goja.FunctionCall) goja.Value {
-			s := thisString("repeat", call.This)
-			n := call.Argument(0).ToFloat()
-			if over(float64(len(s)) * n) {
+		_ = str.Set("repeat", func(c goja.FunctionCall) goja.Value {
+			s := thisString("repeat", c.This)
+			n := c.Argument(0).ToFloat()
+			if over(float64(s.Length()) * n) {
 				tooBig("repeat")
 			}
-			v, err := orig(vm.ToValue(s), vm.ToValue(n))
-			if err != nil {
-				panic(err)
-			}
-			return v
+			return call(orig, s, vm.ToValue(n))
 		})
 	}
 	for _, name := range []string{"padStart", "padEnd"} {
@@ -202,21 +212,21 @@ func limitBuiltins(vm *goja.Runtime) {
 		if !ok {
 			continue
 		}
-		_ = str.Set(name, func(call goja.FunctionCall) goja.Value {
-			s := thisString(name, call.This)
-			target := call.Argument(0).ToFloat()
-			args := []goja.Value{vm.ToValue(target)}
-			if pad := call.Argument(1); !goja.IsUndefined(pad) {
-				args = append(args, vm.ToValue(pad.String()))
+		_ = str.Set(name, func(c goja.FunctionCall) goja.Value {
+			s := thisString(name, c.This)
+			target := c.Argument(0).ToFloat()
+			// As the spec does: nothing to pad means the filler is never read.
+			if math.IsNaN(target) || target <= float64(s.Length()) {
+				return s
 			}
 			if over(target) {
 				tooBig(name)
 			}
-			v, err := orig(vm.ToValue(s), args...)
-			if err != nil {
-				panic(err)
+			args := []goja.Value{vm.ToValue(target)}
+			if pad := c.Argument(1); !goja.IsUndefined(pad) {
+				args = append(args, jsString(pad))
 			}
-			return v
+			return call(orig, s, args...)
 		})
 	}
 
@@ -230,28 +240,29 @@ func limitBuiltins(vm *goja.Runtime) {
 		if math.IsNaN(l) || l <= 0 {
 			return 0
 		}
-		return int64(math.Min(l, 1<<53-1))
+		return int64(math.Min(math.Trunc(l), 1<<53-1))
 	}
-	// relative turns a start or end argument into an index (as the spec does).
+	// relative turns a start or end argument into an index, as the spec does:
+	// truncate toward zero first, then count a negative from the end.
 	relative := func(v goja.Value, n, def int64) int64 {
 		if goja.IsUndefined(v) {
 			return def
 		}
 		r := v.ToFloat()
-		switch {
-		case math.IsNaN(r):
+		if math.IsNaN(r) {
 			return 0
-		case r < 0:
-			return int64(math.Max(float64(n)+math.Max(r, -1<<62), 0))
-		default:
-			return int64(math.Min(r, float64(n)))
 		}
+		r = math.Trunc(r)
+		if r < 0 {
+			return int64(math.Max(float64(n)+r, 0))
+		}
+		return int64(math.Min(r, float64(n)))
 	}
-	_ = arr.Set("fill", func(call goja.FunctionCall) goja.Value {
-		o := call.This.ToObject(vm)
+	_ = arr.Set("fill", func(c goja.FunctionCall) goja.Value {
+		o := c.This.ToObject(vm)
 		n := length(o)
-		value := call.Argument(0)
-		start, end := relative(call.Argument(1), n, 0), relative(call.Argument(2), n, n)
+		value := c.Argument(0)
+		start, end := relative(c.Argument(1), n, 0), relative(c.Argument(2), n, n)
 		if over(float64(end - start)) {
 			tooBig("fill")
 		}
@@ -263,34 +274,38 @@ func limitBuiltins(vm *goja.Runtime) {
 		return o
 	})
 	joining := map[*goja.Object]bool{} // arrays being joined, so a cycle gives ""
-	_ = arr.Set("join", func(call goja.FunctionCall) goja.Value {
-		o := call.This.ToObject(vm)
+	_ = arr.Set("join", func(c goja.FunctionCall) goja.Value {
+		o := c.This.ToObject(vm)
 		if joining[o] {
 			return vm.ToValue("")
 		}
 		n := length(o)
-		sep := ","
-		if s := call.Argument(0); !goja.IsUndefined(s) {
-			sep = s.String()
+		sep := jsString(vm.ToValue(","))
+		if s := c.Argument(0); !goja.IsUndefined(s) {
+			sep = jsString(s)
 		}
-		if over(float64(n)) || (n > 0 && over(float64(n-1)*float64(len(sep)))) {
+		if over(float64(n)) || (n > 0 && over(float64(n-1)*float64(sep.Length()))) {
 			tooBig("join")
 		}
 		joining[o] = true
 		defer delete(joining, o)
-		var b strings.Builder
+		var b goja.StringBuilder
+		size := 0
 		for i := int64(0); i < n; i++ {
 			if i > 0 {
+				size += sep.Length()
 				b.WriteString(sep)
 			}
 			if v := o.Get(strconv.FormatInt(i, 10)); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
-				b.WriteString(v.String())
-			}
-			if over(float64(b.Len())) {
-				tooBig("join")
+				item := jsString(v)
+				if over(float64(size + item.Length())) {
+					tooBig("join")
+				}
+				size += item.Length()
+				b.WriteString(item)
 			}
 		}
-		return vm.ToValue(b.String())
+		return b.String()
 	})
 }
 

@@ -247,16 +247,19 @@ func (e *Engine) load(path string) (*Extension, error) {
 	installHostAPI(e, ext)
 
 	ext.mu.Lock()
+	defer ext.mu.Unlock()
 	err = ext.guard(loadTimeout, func(context.Context) error {
 		_, err := ext.vm.RunScript(filepath.Base(path), string(src))
 		return err
 	})
-	ext.mu.Unlock()
 	if err != nil {
+		ext.publish = nil
 		return nil, fmt.Errorf("eval: %w", err)
 	}
 
-	// Only a fully loaded extension is handed to callers outside this engine.
+	// Only a fully loaded extension is handed to callers outside this engine;
+	// later registrations take effect at once (see register).
+	ext.loaded = true
 	for _, publish := range ext.publish {
 		publish()
 	}

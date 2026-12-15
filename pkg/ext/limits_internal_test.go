@@ -259,6 +259,15 @@ hetty.on("request", function () {
     if ("ab".repeat(3) !== "ababab" || [1, 2].join("-") !== "1-2" || [1, , null, 3].join() !== "1,,,3" ||
         "7".padStart(3, "0") !== "007" || "7".padEnd(3) !== "7  " || [0, 0, 0].fill(5, 1).join("") !== "055") throw "wrong";
     var cyclic = [1]; cyclic.push(cyclic); if (cyclic.join("-") !== "1-") throw "cycle";
+    // Positions are truncated before counting from the end, as the spec says.
+    if ([1, 2, 3].fill(9, -1.5).join("") !== "129") throw "fill position";
+    // Nothing to pad: the filler is never read.
+    var touched = false;
+    if ("abc".padStart(2, {toString: function () { touched = true; return "x"; }}) !== "abc" || touched) throw "pad filler";
+    // Unpaired surrogates survive.
+    var lone = "\uD800";
+    if (lone.repeat(2).charCodeAt(1) !== 0xD800 || lone.padEnd(2, lone).charCodeAt(1) !== 0xD800 ||
+        [lone, lone].join("").charCodeAt(1) !== 0xD800) throw "surrogates";
   });
   // A value that changes between reads is read once: checked and used alike.
   var calls = 0;
@@ -329,5 +338,22 @@ throw new Error("broken extension");`); err == nil {
 	mustLoad(t, e, `hetty.registerPayloadProcessor({id: "p", process: function (s) { return s + "!"; }});`)
 	if got, err := in.processors["ext:test:p"]("hi"); err != nil || got != "hi!" {
 		t.Fatalf("a loaded processor: %q, %v", got, err)
+	}
+}
+
+// A payload function registered after loading (from a hook, say) reaches
+// Intruder at once rather than waiting forever.
+func TestPayloadFunctionsRegisteredLaterArePublished(t *testing.T) {
+	e, in := newTestEngine(t, Config{})
+	x := mustLoad(t, e, `hetty.on("request", function () {
+  hetty.registerPayloadProcessor({id: "late", process: function (s) { return s + "?"; }});
+});`)
+	x.runRequestHooks(testRequest("http://127.0.0.1/"))
+	p, ok := in.processors["ext:test:late"]
+	if !ok {
+		t.Fatal("a processor registered after loading never reached Intruder")
+	}
+	if got, err := p("x"); err != nil || got != "x?" {
+		t.Fatalf("the late processor: %q, %v", got, err)
 	}
 }
