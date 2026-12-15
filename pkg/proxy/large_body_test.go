@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -472,4 +473,63 @@ func TestProxyRefusesHettysOwnAddress(t *testing.T) {
 		t.Fatalf("another local port was not proxied: %v %v", res, err)
 	}
 	_ = res.Body.Close()
+}
+
+// Through an upstream proxy the connection-time check only sees the upstream,
+// so a request for Hetty's own address is refused before it is handed on.
+// Other destinations still go to the upstream.
+func TestProxyRefusesHettyThroughAnUpstreamProxy(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.URL.String())
+		mu.Unlock()
+	}))
+	defer upstream.Close()
+	self, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer self.Close()
+	selfAddr := self.Addr().String()
+
+	dir := t.TempDir()
+	cert, key, err := LoadOrCreateCA(filepath.Join(dir, "key.pem"), filepath.Join(dir, "cert.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upURL, _ := url.Parse(upstream.URL)
+	p, err := NewProxy(Config{CACert: cert, CAKey: key, Logger: log.NewNopLogger(), UpstreamProxy: upURL, SelfAddr: selfAddr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := proxiedClient(t, p)
+	_, port, _ := net.SplitHostPort(selfAddr)
+	for _, target := range []string{"http://" + selfAddr + "/api/", "http://localhost:" + port + "/api/"} {
+		if res, err := client.Get(target); err == nil {
+			_ = res.Body.Close()
+			if res.StatusCode == http.StatusOK {
+				t.Errorf("%s went through the upstream proxy to Hetty's own address", target)
+			}
+		}
+	}
+	mu.Lock()
+	if len(seen) != 0 {
+		t.Fatalf("the upstream proxy was asked for Hetty's own address: %v", seen)
+	}
+	mu.Unlock()
+	res, err := client.Get("http://198.51.100.7/elsewhere") // answered by the local upstream stub
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("another destination did not reach the upstream proxy: %v %v", res, err)
+	}
+	_ = res.Body.Close()
+}
+
+func TestSelfPortIsNumeric(t *testing.T) {
+	for addr, want := range map[string]string{"127.0.0.1:8080": "8080", ":http": "80", "localhost:https": "443", "nonsense": ""} {
+		if got := numericPort(addr); got != want {
+			t.Errorf("numericPort(%q) = %q, want %q", addr, got, want)
+		}
+	}
 }

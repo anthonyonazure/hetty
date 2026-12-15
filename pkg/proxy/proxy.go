@@ -91,9 +91,7 @@ func NewProxy(cfg Config) (*Proxy, error) {
 		proxyFunc = http.ProxyURL(cfg.UpstreamProxy)
 	}
 
-	if _, port, err := net.SplitHostPort(cfg.SelfAddr); err == nil {
-		p.selfPort = port
-	}
+	p.selfPort = numericPort(cfg.SelfAddr)
 
 	transport := &http.Transport{
 		// Values taken from `http.DefaultTransport`.
@@ -114,7 +112,7 @@ func NewProxy(cfg Config) (*Proxy, error) {
 	}
 
 	p.handler = &httputil.ReverseProxy{
-		Transport:      transport,
+		Transport:      selfCheckTransport{RoundTripper: transport, proxy: proxyFunc, port: p.selfPort},
 		Director:       p.modifyRequest,
 		ModifyResponse: p.modifyResponse,
 		ErrorHandler:   p.errorHandler,

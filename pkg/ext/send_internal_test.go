@@ -146,3 +146,10 @@ func TestSendEndsWithTheCall(t *testing.T) {
 		t.Fatalf("the send returned %q, want it cut off", got)
 	}
 }
+
+func TestHettyPortGivenByName(t *testing.T) {
+	p, err := newSendPolicy(Config{HettyAddr: ":http"})
+	if err != nil || p.selfPort != "80" {
+		t.Fatalf("Hetty's port from \":http\" = %q (%v), want 80", p.selfPort, err)
+	}
+}

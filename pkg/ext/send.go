@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -48,6 +49,10 @@ func newSendPolicy(cfg Config) (*sendPolicy, error) {
 	if cfg.HettyAddr != "" {
 		if _, port, err := net.SplitHostPort(cfg.HettyAddr); err == nil {
 			p.selfPort = port
+			// Connections are dialled by number, so ":http" must match 80.
+			if n, err := net.LookupPort("tcp", port); err == nil {
+				p.selfPort = strconv.Itoa(n)
+			}
 		}
 	}
 	return p, nil
