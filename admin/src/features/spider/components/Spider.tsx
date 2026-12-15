@@ -91,9 +91,17 @@ export default function Spider(): JSX.Element {
           value={maxDepth}
           onChange={(e) => setMaxDepth(e.target.value)}
         />
+        {/* The browser crawler always stays on the seed's host: a rendered page can reach far more than its links. */}
         <FormControlLabel
-          control={<Switch checked={sameHostOnly} onChange={(e) => setSameHostOnly(e.target.checked)} />}
+          control={
+            <Switch
+              checked={sameHostOnly || renderJS}
+              disabled={renderJS}
+              onChange={(e) => setSameHostOnly(e.target.checked)}
+            />
+          }
           label="Same host only"
+          title={renderJS ? "Always on when rendering JS in headless Chrome" : undefined}
           sx={{ whiteSpace: "nowrap" }}
         />
         <FormControlLabel

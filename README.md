@@ -150,7 +150,8 @@ seconds and on shutdown.
   server over stdio with 9 tools (`scan_url`, `discover_content`,
   `mine_parameters`, `graphql_introspect`, `smuggle_probe`, `recon_subdomains`,
   `fingerprint`, `run_templates`, `decode`), so Claude Code, Claude Desktop or
-  any MCP client can drive Hetty.
+  any MCP client can drive Hetty. The tools only reach targets you list when
+  you start it.
 - **AI analyst** (optional, needs an Anthropic API key): rates how likely a
   scanner finding is a false positive, suggests payloads, and drafts a proof of
   concept report.
@@ -303,8 +304,8 @@ hetty scan --target https://staging.example.com/ --crawl --fail-on high --format
 # Headless attack surface sweep (modes: recon, web, full, nuke)
 hetty sweep --targets example.com,api.example.com --mode web
 
-# MCP server over stdio, for AI agents
-hetty mcp
+# MCP server over stdio, for AI agents, limited to the targets you list
+hetty mcp --allowed-targets example.com,*.example.com
 
 # Add or remove the root certificate from trust stores
 hetty cert install
@@ -314,8 +315,23 @@ hetty cert uninstall
 To use the MCP server from Claude Code, for example:
 
 ```sh
-claude mcp add hetty -- /path/to/hetty mcp
+claude mcp add hetty -- /path/to/hetty mcp --allowed-targets example.com,*.example.com
 ```
+
+The allow-list is fixed when the server starts, so an agent cannot widen it.
+Every tool that touches the network refuses a target that is not on it, and
+the tools that follow redirects do not follow one off it. With no list, those
+tools refuse everything; only `decode` works. Entries are separated by commas:
+
+- `example.com` allows exactly that host, on any port;
+- `*.example.com` allows its subdomains, not `example.com` itself
+  (`recon_subdomains` may still enumerate `example.com`);
+- an IP address or a range such as `10.0.0.0/24` allows targets written as IP
+  addresses in it. Host names are never resolved to match a range, so list
+  them by name.
+
+The list can also come from the `HETTY_MCP_ALLOWED_TARGETS` environment
+variable, which is added to the flag.
 
 <details>
 <summary><b>REST API endpoints</b></summary>
@@ -397,6 +413,16 @@ Hetty also keeps its own outbound connections honest:
 - The crawler does not follow redirects outside the crawl's scope, and
   Crawl & Scan (which attacks what it crawls) always stays on the target's
   host unless you list other hosts.
+- The JavaScript crawler and screenshots run Chrome with a filter in front of
+  it. Chrome reaches the target's hosts at any address, and other hosts only
+  at public internet addresses, so a page can load scripts and fonts from a
+  CDN but cannot make Chrome reach this machine, your private network or a
+  cloud metadata address. The JavaScript crawler also stays on the seed's host
+  plus any hosts you list (its "Same host only" switch is always on), and
+  refuses page loads, frames and redirects that lead elsewhere. Pop-ups are
+  blocked.
+- `hetty mcp` tools only reach the targets you list (see
+  [Command line](#command-line)).
 - Reports and snapshots saved to a local folder stay inside that folder.
 
 The proxy port itself has no login, by design: anyone who can reach it can send
@@ -426,18 +452,27 @@ Read these before you rely on the fork.
   appear behind a form are tested when you proxy or scan a request that uses
   them.
 - **The JavaScript crawler and screenshots run a real Chrome.** A page they
-  load can make Chrome request other addresses, including ones on your
-  network, and the crawl scope does not stop those requests. Use them only on
-  targets you are allowed to test.
-- **The proxy holds each response in memory.** Very large downloads through the
-  proxy use several times their size in memory while they pass through (a
-  300 MB download peaked at about 1.6 GB in testing). Compressed responses that would
-  inflate past 32 MB are passed through without being decoded, and the request
-  log keeps at most the first 32 MB of any body.
-- **AI agents using `hetty mcp` choose their own targets.** The MCP tools scan
-  whatever URL the agent asks for, with no engagement scope. If scanned
-  content steers the agent, it can point Hetty at other hosts, including ones
-  on your network.
+  load can still send requests to public internet hosts, as any browser would.
+  Only page loads are held to the crawl's hosts, and when you list several
+  hosts, a frame from one of them can still move itself to a public page
+  (Chrome runs it apart from the page, out of reach of that check; links in
+  frames are never crawled). Use them only on targets you are allowed to test.
+- **Bodies over 32 MiB stream through the proxy instead of being inspected.**
+  Hetty holds at most the first 32 MiB of a request or response for the
+  request log, intercept, match and replace, extensions, the scanner and the
+  site map, then passes the whole body on unchanged. Edits to such a body are
+  not applied (header edits are), and a compressed one stays compressed. Each
+  large transfer in flight still costs a few hundred MB while it passes
+  (about 600 MB with a project open in testing, whatever the body's size), so
+  many at once add up. Compressed responses that would inflate past 32 MB are
+  passed through without being decoded.
+- **`hetty mcp` trusts its allow-list by name.** A host on the list is reached
+  at whatever address it resolves to, so list only hosts you are allowed to
+  test.
+- **Live WebSocket history is capped.** It keeps the newest 10,000 messages
+  and 16 MB of message text, shortens any single message over 64 KB (marked
+  as truncated), and keeps at most 1,000 connections, forgetting closed ones
+  (oldest first) before open ones.
 - **The Dashboard and asset graph do not see proxy or scanner results.** They
   are filled by recon tools, sweeps, monitors and workflows, so after a manual
   testing session the dashboard stays empty.

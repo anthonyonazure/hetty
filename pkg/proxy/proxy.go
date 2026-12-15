@@ -1,12 +1,14 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
 	"net/http"
@@ -25,7 +27,12 @@ var ulidEntropy = rand.New(rand.NewSource(time.Now().UnixNano()))
 
 type contextKey int
 
-const reqIDKey contextKey = 0
+const (
+	reqIDKey contextKey = iota
+	// inspectBodyKey holds the start of a request body too large to hold,
+	// for response modifiers that look at the request.
+	inspectBodyKey
+)
 
 // Proxy implements http.Handler and offers MITM behaviour for modifying
 // HTTP requests and responses.
@@ -170,22 +177,190 @@ func (p *Proxy) modifyRequest(r *http.Request) {
 		fn = p.reqModifiers[i](fn)
 	}
 
+	if r.Body == nil || r.Body == http.NoBody {
+		fn(r)
+		return
+	}
+
+	split, err := splitBody(r.Body)
+	if err != nil {
+		// Let the upstream request fail with the read error.
+		r.Body = split.stream(err)
+		fn(r)
+		return
+	}
+	if !split.large {
+		if len(split.prefix) == 0 {
+			r.Body = http.NoBody
+		} else {
+			r.Body = io.NopCloser(bytes.NewReader(split.prefix))
+		}
+		r.ContentLength = int64(len(split.prefix))
+		fn(r)
+		return
+	}
+
+	// Too large to hold: the modifiers see the first maxInspectSize bytes,
+	// then the whole body streams to the server unchanged. Response modifiers
+	// get the same start (see modifyResponse), never the streaming body.
+	contentLength, header := r.ContentLength, r.Header.Get("Content-Length")
+	r.Body = io.NopCloser(bytes.NewReader(split.prefix))
+	r.ContentLength = int64(len(split.prefix))
 	fn(r)
+	*r = *r.WithContext(context.WithValue(r.Context(), inspectBodyKey, split.prefix))
+	r.Body = split.stream(nil)
+	r.ContentLength = contentLength
+	restoreContentLength(r.Header, header)
 }
 
 func (p *Proxy) modifyResponse(res *http.Response) error {
 	fn := nopResModifier
 
-	// TODO: Make decompressing gzip formatted response bodies a configurable project setting.
-	if err := gunzipResponseBody(res); err != nil {
-		return fmt.Errorf("proxy: failed to gunzip response body: %w", err)
-	}
-
 	for i := len(p.resModifiers) - 1; i >= 0; i-- {
 		fn = p.resModifiers[i](fn)
 	}
 
-	return fn(res)
+	// A request body too large to hold may still be streaming to the server.
+	// Modifiers that look at the request get its start, never the live body.
+	if res.Request != nil {
+		if start, ok := res.Request.Context().Value(inspectBodyKey).([]byte); ok {
+			sent := res.Request
+			view := *sent
+			view.Body = io.NopCloser(bytes.NewReader(start))
+			view.ContentLength = int64(len(start))
+			res.Request = &view
+			defer func() { res.Request = sent }()
+		}
+	}
+
+	// A protocol switch (such as a WebSocket handshake) has no body to read:
+	// its body is the upgraded connection, which must reach the client as is.
+	if res.StatusCode == http.StatusSwitchingProtocols {
+		upgraded := res.Body
+		res.Body = http.NoBody
+		err := fn(res)
+		res.Body = upgraded
+		return err
+	}
+
+	split, err := splitBody(res.Body)
+	if err != nil {
+		return fmt.Errorf("proxy: could not read response body: %w", err)
+	}
+	if !split.large {
+		res.Body = io.NopCloser(bytes.NewReader(split.prefix))
+
+		// TODO: Make decompressing gzip formatted response bodies a configurable project setting.
+		if err := gunzipResponseBody(res); err != nil {
+			return fmt.Errorf("proxy: failed to gunzip response body: %w", err)
+		}
+
+		return fn(res)
+	}
+
+	// Too large to hold: the modifiers see the first maxInspectSize bytes
+	// (still compressed, if it was), then the whole body streams to the
+	// client unchanged. Header changes they make are kept.
+	contentLength, header := res.ContentLength, res.Header.Get("Content-Length")
+	res.Body = io.NopCloser(bytes.NewReader(split.prefix))
+	res.ContentLength = int64(len(split.prefix))
+	err = fn(res)
+	res.Body = split.stream(nil)
+	res.ContentLength = contentLength
+	restoreContentLength(res.Header, header)
+
+	return err
+}
+
+// maxInspectSize bounds how much of one request or response body the proxy
+// holds in memory for its modifiers: the request log, intercept, match and
+// replace, extensions, the passive scanner and the site map. Larger bodies
+// are not held: the modifiers see only their first maxInspectSize bytes, any
+// change they make to the body is not applied, and the body streams through
+// unchanged. A variable so tests can use a smaller value.
+var maxInspectSize int64 = 32 << 20
+
+// splitBodyResult is a body read up to maxInspectSize bytes.
+type splitBodyResult struct {
+	prefix []byte        // up to maxInspectSize bytes
+	extra  []byte        // the probe byte past maxInspectSize, when large
+	rest   io.ReadCloser // the unread remainder of the original body
+	large  bool          // the body is longer than maxInspectSize
+}
+
+// splitBody reads at most maxInspectSize bytes of body, then probes one more
+// byte to learn whether there is more. It never buffers past the limit, so
+// memory stays bounded whatever Content-Length says, including for chunked
+// bodies with no length.
+func splitBody(body io.ReadCloser) (splitBodyResult, error) {
+	res := splitBodyResult{rest: body}
+	if body == nil || body == http.NoBody {
+		return res, nil
+	}
+	var buf bytes.Buffer
+	n, err := io.CopyN(&buf, body, maxInspectSize)
+	res.prefix = buf.Bytes()
+	if err == io.EOF {
+		_ = body.Close()
+		return res, nil
+	}
+	if err != nil {
+		return res, err
+	}
+	if n < maxInspectSize {
+		_ = body.Close()
+		return res, nil
+	}
+	var probe [1]byte
+	m, err := io.ReadFull(body, probe[:])
+	if m == 1 {
+		res.extra = probe[:1]
+		res.large = true
+		return res, nil
+	}
+	if err == io.EOF || errors.Is(err, io.ErrUnexpectedEOF) {
+		_ = body.Close()
+		return res, nil
+	}
+	return res, err
+}
+
+// stream returns the full body: the prefix, the probe byte and the rest, or
+// the prefix followed by readErr when reading failed.
+func (s splitBodyResult) stream(readErr error) io.ReadCloser {
+	parts := []io.Reader{bytes.NewReader(s.prefix), bytes.NewReader(s.extra)}
+	if readErr != nil {
+		parts = append(parts, errReader{readErr})
+	} else if s.large {
+		parts = append(parts, s.rest)
+	}
+	return streamBody{Reader: io.MultiReader(parts...), closer: s.rest}
+}
+
+type streamBody struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (b streamBody) Close() error {
+	if b.closer == nil {
+		return nil
+	}
+	return b.closer.Close()
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+// restoreContentLength puts back the Content-Length header a modifier may
+// have rewritten for the shortened view of a large body.
+func restoreContentLength(h http.Header, original string) {
+	if original == "" {
+		h.Del("Content-Length")
+		return
+	}
+	h.Set("Content-Length", original)
 }
 
 func WithRequestID(ctx context.Context, id ulid.ULID) context.Context {

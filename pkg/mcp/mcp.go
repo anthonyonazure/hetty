@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 )
 
@@ -26,16 +27,48 @@ type Tool struct {
 	Description string                 `json:"description"`
 	InputSchema map[string]interface{} `json:"inputSchema"`
 	Handler     ToolHandler            `json:"-"`
+	// TargetArg names the argument that holds the host or URL the tool will
+	// contact. Tools that touch the network must set it: the server checks
+	// that argument against its TargetCheck before the handler runs, and
+	// refuses the call when no check is installed.
+	TargetArg string `json:"-"`
 }
+
+// TargetCheck decides whether a tool may contact target (a URL or host). A
+// non-nil error refuses the call; its text is returned to the client.
+type TargetCheck func(target string) error
 
 // Server is a stdio MCP server.
 type Server struct {
 	name    string
 	version string
 
-	mu    sync.RWMutex
-	tools map[string]Tool
-	order []string
+	mu          sync.RWMutex
+	tools       map[string]Tool
+	order       []string
+	targetCheck TargetCheck
+}
+
+// SetTargetCheck installs the check applied to every tool that declares a
+// TargetArg. Set it once, before serving.
+func (s *Server) SetTargetCheck(fn TargetCheck) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.targetCheck = fn
+}
+
+// Tools returns the registered tools in registration order.
+func (s *Server) Tools() []Tool { return s.toolList() }
+
+// CallTool runs a tool exactly as a client's tools/call would, returning its
+// text and whether it is an error.
+func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage) (string, bool) {
+	params, _ := json.Marshal(map[string]interface{}{"name": name, "arguments": args})
+	res := s.callTool(ctx, params)
+	if len(res.Content) == 0 {
+		return "", res.IsError
+	}
+	return res.Content[0].Text, res.IsError
 }
 
 // NewServer returns an MCP server.
@@ -184,9 +217,40 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) callResul
 
 	s.mu.RLock()
 	tool, ok := s.tools[p.Name]
+	check := s.targetCheck
 	s.mu.RUnlock()
 	if !ok {
 		return textResult(fmt.Sprintf("unknown tool: %s", p.Name), true)
+	}
+
+	if tool.TargetArg != "" {
+		if check == nil {
+			return textResult("refused: no targets are allowed for this server", true)
+		}
+		var args map[string]interface{}
+		if len(p.Arguments) > 0 {
+			if err := json.Unmarshal(p.Arguments, &args); err != nil {
+				return textResult("invalid arguments: "+err.Error(), true)
+			}
+		}
+		// Handlers decode arguments with encoding/json, which matches names
+		// case-insensitively (with Unicode folding), so "URL" or "ſeed" would
+		// reach the same field. Require exactly one spelling, the exact one,
+		// so the value checked is the value the handler uses.
+		variants := 0
+		for k := range args {
+			if strings.EqualFold(k, tool.TargetArg) {
+				variants++
+			}
+		}
+		raw, exact := args[tool.TargetArg]
+		target, isString := raw.(string)
+		if variants != 1 || !exact || !isString {
+			return textResult(fmt.Sprintf("refused: %q must be given exactly once, as a string", tool.TargetArg), true)
+		}
+		if err := check(target); err != nil {
+			return textResult("refused: "+err.Error(), true)
+		}
 	}
 
 	out, err := tool.Handler(ctx, p.Arguments)

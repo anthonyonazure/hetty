@@ -27,12 +27,21 @@ import (
 // Code, etc.) to drive by natural language.
 func newMCPCommand() *ffcli.Command {
 	fs := flag.NewFlagSet("hetty mcp", flag.ExitOnError)
+	allowed := fs.String("allowed-targets", "",
+		"Comma-separated hosts the tools may contact: example.com, *.example.com (subdomains), an IP, or a CIDR range. "+
+			"Also read from "+mcpAllowEnv+". With none, every network tool refuses.")
 	return &ffcli.Command{
 		Name:       "mcp",
-		ShortUsage: "hetty mcp",
+		ShortUsage: "hetty mcp --allowed-targets example.com,*.example.com",
 		ShortHelp:  "Run an MCP (Model Context Protocol) server exposing Hetty's tools over stdio.",
 		FlagSet:    fs,
-		Exec:       execMCP,
+		Exec: func(ctx context.Context, _ []string) error {
+			allow, err := parseTargetAllowList(*allowed + "," + os.Getenv(mcpAllowEnv))
+			if err != nil {
+				return err
+			}
+			return execMCP(ctx, allow)
+		},
 	}
 }
 
@@ -51,18 +60,38 @@ func toJSON(v interface{}) (string, error) {
 	return string(b), err
 }
 
-func execMCP(ctx context.Context, _ []string) error {
+// mcpCTLogURL, when set, replaces crt.sh for recon_subdomains. Tests point it
+// at a closed local port, so no test can query the public service.
+var mcpCTLogURL string
+
+func execMCP(ctx context.Context, allow *targetAllowList) error {
+	srv := buildMCPServer(allow)
+	fmt.Fprintf(os.Stderr, "hetty MCP server ready on stdio. %s\n", allow.Summary())
+	return srv.Serve(ctx, os.Stdin, os.Stdout)
+}
+
+// buildMCPServer registers the tools. Every tool that contacts the network
+// names its target argument (TargetArg), and the server checks it against the
+// allow-list before the tool runs; tools that follow redirects check each
+// redirect against the list too.
+func buildMCPServer(allow *targetAllowList) *mcp.Server {
 	srv := mcp.NewServer("hetty", version)
+	srv.SetTargetCheck(allow.Check)
 
 	scanSvc := scan.NewService(scan.Config{Repository: newMemScanRepo(), Options: scan.DefaultOptions()})
 	discoveryEngine := discovery.New()
 	paramEngine := paramminer.New()
 	smuggleProbe := smuggle.Probe
 	reconEngine := recon.New()
+	reconEngine.SetCheckRedirect(allow.CheckRedirect)
+	if mcpCTLogURL != "" {
+		reconEngine.SetCTLogURL(mcpCTLogURL)
+	}
 	tmplEngine := template.New()
 	tmpls := template.Builtins()
 
 	srv.Register(mcp.Tool{
+		TargetArg:   "url",
 		Name:        "scan_url",
 		Description: "Actively scan a single URL for web vulnerabilities (XSS, SQLi, command injection, SSTI, path traversal, open redirect, etc.) and return the findings.",
 		InputSchema: obj(map[string]interface{}{
@@ -92,6 +121,7 @@ func execMCP(ctx context.Context, _ []string) error {
 	})
 
 	srv.Register(mcp.Tool{
+		TargetArg:   "seed",
 		Name:        "discover_content",
 		Description: "Brute-force hidden paths and files on a target (forced browsing). Returns discovered URLs with their status codes.",
 		InputSchema: obj(map[string]interface{}{
@@ -111,6 +141,7 @@ func execMCP(ctx context.Context, _ []string) error {
 	})
 
 	srv.Register(mcp.Tool{
+		TargetArg:   "target",
 		Name:        "mine_parameters",
 		Description: "Discover hidden/unlinked request parameters on a target (Param Miner). Returns parameters that are reflected or change the response.",
 		InputSchema: obj(map[string]interface{}{
@@ -131,6 +162,7 @@ func execMCP(ctx context.Context, _ []string) error {
 	})
 
 	srv.Register(mcp.Tool{
+		TargetArg:   "endpoint",
 		Name:        "graphql_introspect",
 		Description: "Run the GraphQL introspection query against an endpoint, returning whether introspection is exposed and the schema.",
 		InputSchema: obj(map[string]interface{}{
@@ -141,7 +173,7 @@ func execMCP(ctx context.Context, _ []string) error {
 			if err := json.Unmarshal(args, &a); err != nil {
 				return "", err
 			}
-			res, err := gql.Introspect(ctx, a.Endpoint, gql.Options{})
+			res, err := gql.Introspect(ctx, a.Endpoint, gql.Options{CheckRedirect: allow.CheckRedirect})
 			if err != nil {
 				return "", err
 			}
@@ -150,6 +182,7 @@ func execMCP(ctx context.Context, _ []string) error {
 	})
 
 	srv.Register(mcp.Tool{
+		TargetArg:   "target",
 		Name:        "smuggle_probe",
 		Description: "Timing-based HTTP request smuggling probe (CL.TE / TE.CL desync detection) against an authorized target.",
 		InputSchema: obj(map[string]interface{}{
@@ -169,6 +202,7 @@ func execMCP(ctx context.Context, _ []string) error {
 	})
 
 	srv.Register(mcp.Tool{
+		TargetArg:   "domain",
 		Name:        "recon_subdomains",
 		Description: "Enumerate a domain's subdomains from Certificate Transparency logs (crt.sh) and resolve which are live.",
 		InputSchema: obj(map[string]interface{}{
@@ -188,6 +222,7 @@ func execMCP(ctx context.Context, _ []string) error {
 	})
 
 	srv.Register(mcp.Tool{
+		TargetArg:   "url",
 		Name:        "fingerprint",
 		Description: "Fingerprint the technology stack of a URL (server, framework, CMS, libraries) from headers, cookies and body signatures.",
 		InputSchema: obj(map[string]interface{}{
@@ -207,6 +242,7 @@ func execMCP(ctx context.Context, _ []string) error {
 	})
 
 	srv.Register(mcp.Tool{
+		TargetArg:   "target",
 		Name:        "run_templates",
 		Description: "Run Hetty's built-in nuclei-style detection templates (exposed .git/.env, actuator, phpinfo, directory listing) against a target.",
 		InputSchema: obj(map[string]interface{}{
@@ -253,6 +289,5 @@ func execMCP(ctx context.Context, _ []string) error {
 		},
 	})
 
-	fmt.Fprintln(os.Stderr, "hetty MCP server ready on stdio.")
-	return srv.Serve(ctx, os.Stdin, os.Stdout)
+	return srv
 }

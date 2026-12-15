@@ -46,6 +46,10 @@ fragment TypeRef on __Type {
 type Options struct {
 	Headers   map[string]string `json:"headers"`
 	TimeoutMs int               `json:"timeoutMs"`
+	// CheckRedirect, when set, decides whether to follow each redirect (as
+	// http.Client.CheckRedirect). Callers with a target allow-list use it so
+	// a redirect cannot take the request to a host outside the list.
+	CheckRedirect func(req *http.Request, via []*http.Request) error `json:"-"`
 }
 
 // Field is a field on a GraphQL type.
@@ -91,7 +95,7 @@ func Introspect(ctx context.Context, endpoint string, opts Options) (Result, err
 	if timeout <= 0 {
 		timeout = 20 * time.Second
 	}
-	client := &http.Client{Timeout: timeout}
+	client := &http.Client{Timeout: timeout, CheckRedirect: opts.CheckRedirect}
 
 	reqBody, _ := json.Marshal(map[string]string{"query": introspectionQuery})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody))

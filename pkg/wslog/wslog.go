@@ -8,6 +8,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Direction is the travel direction of a message.
@@ -28,8 +29,22 @@ type Message struct {
 	Text      string    `json:"text,omitempty"`
 	Binary    bool      `json:"binary"`
 	Length    int       `json:"length"`
+	// Truncated is set when Text holds only the first maxStoredText bytes of
+	// the payload; Length is always the full payload size.
+	Truncated bool      `json:"truncated,omitempty"`
 	Time      time.Time `json:"time"`
 }
+
+// History limits. The store lives in memory and is saved to the database as a
+// single value, so without bounds a busy or hostile WebSocket could grow it
+// until memory runs out or the value is too large to save. The oldest
+// messages are dropped first. Variables so tests can use smaller values.
+var (
+	maxStoredText  = 64 << 10 // text kept per message
+	maxTotalText   = 16 << 20 // text kept across all messages
+	maxMessages    = 10000
+	maxConnections = 1000
+)
 
 // Connection summarizes one WebSocket connection.
 type Connection struct {
@@ -42,11 +57,12 @@ type Connection struct {
 
 // Store holds observed messages and connections.
 type Store struct {
-	mu       sync.Mutex
-	now      func() time.Time
-	seq      uint64
-	conns    map[string]*Connection
-	messages []Message
+	mu        sync.Mutex
+	now       func() time.Time
+	seq       uint64
+	conns     map[string]*Connection
+	messages  []Message
+	textBytes int // total len(Text) across messages
 }
 
 // New returns an empty store.
@@ -75,6 +91,7 @@ func (s *Store) Open(url string) string {
 	defer s.mu.Unlock()
 	id := s.nextID()
 	s.conns[id] = &Connection{ID: id, URL: url, OpenedAt: s.now().UTC()}
+	s.pruneConnections()
 	return id
 }
 
@@ -99,7 +116,7 @@ func (s *Store) LogMessage(connID, url string, outgoing bool, opcode, text strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.messages = append(s.messages, Message{
+	m := Message{
 		ID:        s.nextID(),
 		ConnID:    connID,
 		URL:       url,
@@ -109,10 +126,91 @@ func (s *Store) LogMessage(connID, url string, outgoing bool, opcode, text strin
 		Binary:    binary,
 		Length:    length,
 		Time:      s.now().UTC(),
-	})
+	}
+	truncateText(&m)
+	s.messages = append(s.messages, m)
+	s.textBytes += len(m.Text)
 	if c, ok := s.conns[connID]; ok {
 		c.Messages++
 	}
+	s.enforceLimits()
+}
+
+// truncateText keeps at most maxStoredText bytes of a message's text, cut on
+// a UTF-8 boundary.
+func truncateText(m *Message) {
+	if len(m.Text) <= maxStoredText {
+		return
+	}
+	cut := maxStoredText
+	for cut > 0 && !utf8.RuneStart(m.Text[cut]) {
+		cut--
+	}
+	// Copy so the full payload is not kept alive by the shortened string.
+	m.Text = string([]byte(m.Text[:cut]))
+	m.Truncated = true
+}
+
+// enforceLimits drops the oldest messages until the store is within its
+// message and text limits, then prunes connections. Callers hold s.mu.
+func (s *Store) enforceLimits() {
+	drop := 0
+	for drop < len(s.messages) && (len(s.messages)-drop > maxMessages || s.textBytes > maxTotalText) {
+		old := s.messages[drop]
+		s.textBytes -= len(old.Text)
+		if c, ok := s.conns[old.ConnID]; ok && c.Messages > 0 {
+			c.Messages--
+		}
+		drop++
+	}
+	if drop > 0 {
+		// Copy rather than reslice, so dropped messages can be collected.
+		s.messages = append([]Message(nil), s.messages[drop:]...)
+	}
+	s.pruneConnections()
+}
+
+// pruneConnections removes closed connections with no stored messages, then
+// the oldest connections (and their messages) while there are too many.
+func (s *Store) pruneConnections() {
+	for id, c := range s.conns {
+		if c.Closed && c.Messages <= 0 {
+			delete(s.conns, id)
+		}
+	}
+	if len(s.conns) <= maxConnections {
+		return
+	}
+	byAge := make([]*Connection, 0, len(s.conns))
+	for _, c := range s.conns {
+		byAge = append(byAge, c)
+	}
+	// Closed connections go before open ones, then oldest first; IDs are
+	// fixed-width sequence numbers, so they break ties between connections
+	// opened within the same clock tick.
+	sort.Slice(byAge, func(i, j int) bool {
+		if byAge[i].Closed != byAge[j].Closed {
+			return byAge[i].Closed
+		}
+		if !byAge[i].OpenedAt.Equal(byAge[j].OpenedAt) {
+			return byAge[i].OpenedAt.Before(byAge[j].OpenedAt)
+		}
+		return byAge[i].ID < byAge[j].ID
+	})
+	gone := map[string]bool{}
+	for _, c := range byAge[:len(byAge)-maxConnections] {
+		gone[c.ID] = true
+		delete(s.conns, c.ID)
+	}
+	kept := s.messages[:0:0]
+	for _, m := range s.messages {
+		if gone[m.ConnID] {
+			s.textBytes -= len(m.Text)
+			continue
+		}
+		kept = append(kept, m)
+	}
+	s.messages = kept
 }
 
 // Messages returns all messages, optionally filtered by connection ID.
@@ -146,6 +244,7 @@ func (s *Store) Clear() {
 	defer s.mu.Unlock()
 	s.conns = make(map[string]*Connection)
 	s.messages = nil
+	s.textBytes = 0
 }
 
 type wsSnapshot struct {
@@ -175,7 +274,14 @@ func (s *Store) Restore(data []byte) error {
 	if snap.Conns != nil {
 		s.conns = snap.Conns
 	}
+	// Apply the same limits to saved history, which may predate them.
 	s.messages = snap.Messages
+	s.textBytes = 0
+	for i := range s.messages {
+		truncateText(&s.messages[i])
+		s.textBytes += len(s.messages[i].Text)
+	}
 	s.seq = snap.Seq
+	s.enforceLimits()
 	return nil
 }
