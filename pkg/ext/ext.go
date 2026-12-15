@@ -259,15 +259,12 @@ func (e *Engine) load(path string) (*Extension, error) {
 	// Only a fully loaded extension is handed to callers outside this engine,
 	// and only after its lock is released: another part of Hetty taking its
 	// own lock and then this extension's must never wait on the reverse.
-	// Later registrations are handed over as they come (see register).
+	// The queue is drained here, before load returns and in order; anything
+	// registered meanwhile joins the same queue (see register).
 	ext.loaded = true
-	publish := ext.publish
-	ext.publish = nil
+	ext.publishing = true
 	ext.mu.Unlock()
-
-	for _, p := range publish {
-		p()
-	}
+	ext.publishQueued()
 
 	return ext, nil
 }

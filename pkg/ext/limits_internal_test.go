@@ -2,6 +2,7 @@ package ext
 
 import (
 	"context"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"os"
@@ -29,9 +30,13 @@ type stubIntruder struct {
 	mu         sync.RWMutex
 	processors map[string]func(string) (string, error)
 	generators map[string]func() ([]string, error)
+	jitter     bool // pause a random moment before registering, as a busy system might
 }
 
 func (s *stubIntruder) RegisterProcessor(id string, fn func(string) (string, error)) {
+	if s.jitter {
+		time.Sleep(time.Duration(rand.Intn(2000)) * time.Microsecond)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.processors[id] = fn
@@ -425,5 +430,32 @@ func TestRegisteringFromAGeneratorDoesNotDeadlock(t *testing.T) {
 	}
 	if in.waitForProcessor(t, "ext:test:fromgen") == nil {
 		t.Fatal("the processor registered from the generator never arrived")
+	}
+}
+
+// Late registrations reach Intruder in the order they were made, so the most
+// recent version of a payload function is the one in use.
+func TestLateRegistrationsKeepTheirOrder(t *testing.T) {
+	e, in := newTestEngine(t, Config{})
+	in.jitter = true
+	x := mustLoad(t, e, `hetty.on("request", function () {
+  for (var i = 0; i < 50; i++) {
+    (function (n) { hetty.registerPayloadProcessor({id: "p", process: function () { return String(n); }}); })(i);
+  }
+});`)
+	x.runRequestHooks(testRequest("http://127.0.0.1/"))
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		x.mu.Lock()
+		pending := x.publishing || len(x.publish) > 0
+		x.mu.Unlock()
+		if !pending {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond) // let any stragglers land
+	if got, _ := in.processor("ext:test:p")(""); got != "49" {
+		t.Fatalf("the processor in use is version %q, want the last one registered (49)", got)
 	}
 }

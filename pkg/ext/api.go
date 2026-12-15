@@ -51,24 +51,44 @@ type Extension struct {
 	// stopped names the limit the extension went over; it then does nothing
 	// until extensions are reloaded.
 	stopped string
-	// publish holds registrations other parts of Hetty can call at any time
-	// (Intruder payload functions) made during loading; they are handed over
-	// once loading has succeeded. After that, registrations take effect at
-	// once. Both are guarded by mu.
-	publish []func()
-	loaded  bool
+	// publish queues registrations other parts of Hetty can call at any time
+	// (Intruder payload functions), in the order they were made. Nothing is
+	// handed over until loading has succeeded, and then never while mu is
+	// held (see publishQueued). All guarded by mu.
+	publish    []func()
+	loaded     bool
+	publishing bool // a publishQueued is draining the queue
 }
 
-// register hands a registration over once the extension has loaded. The
-// caller holds ext.mu and is inside a call into the script, possibly one
-// Intruder made while holding its own lock (a payload generator), so after
-// loading the hand-over happens on its own goroutine, never in the call.
+// register queues a registration to hand over. The caller holds ext.mu and
+// is inside a call into the script, possibly one Intruder made while holding
+// its own lock (a payload generator), so the hand-over never happens in the
+// call: after loading, a goroutine does it, in order.
 func (ext *Extension) register(fn func()) {
-	if ext.loaded {
-		go fn()
-		return
-	}
 	ext.publish = append(ext.publish, fn)
+	if ext.loaded && !ext.publishing {
+		ext.publishing = true
+		go ext.publishQueued()
+	}
+}
+
+// publishQueued hands queued registrations over in the order they were made,
+// without holding ext.mu while doing so. Only one runs at a time.
+func (ext *Extension) publishQueued() {
+	for {
+		ext.mu.Lock()
+		batch := ext.publish
+		ext.publish = nil
+		if len(batch) == 0 {
+			ext.publishing = false
+			ext.mu.Unlock()
+			return
+		}
+		ext.mu.Unlock()
+		for _, fn := range batch {
+			fn()
+		}
+	}
 }
 
 // isInterrupted reports whether err is a call stopped by a limit.

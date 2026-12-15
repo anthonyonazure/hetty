@@ -347,3 +347,30 @@ func TestInvalidUTF8IsRecordedAsSaved(t *testing.T) {
 		t.Fatalf("an invalid byte counts as %d saved bytes, want 6 (\\ufffd)", n)
 	}
 }
+
+// A clipped value is already within its limit after invalid bytes are
+// replaced, so loading a saved map clips nothing further and keeps every
+// distinct name.
+func TestClippedNamesSurviveSaveAndLoad(t *testing.T) {
+	withLimits(t, 1000, 100000, 32, 16, 16, 50, 1<<20)
+	s := New()
+	// Seven invalid bytes between letters (each becomes 3 bytes) then a
+	// distinguishing letter: replacing after clipping would pass 16 bytes.
+	for _, tail := range []string{"a", "b", "c"} {
+		s.Add(Entry{URL: "https://ex.com/" + strings.Repeat("%FFz", 7) + tail + "/x"})
+	}
+	before := countNodes(s.Tree())
+	walk(s.Tree(), func(n *Node, depth int) {
+		if depth > 0 && len(n.Name) > 16 {
+			t.Errorf("name %q is %d bytes, over the 16-byte limit", n.Name, len(n.Name))
+		}
+	})
+	snap, _ := s.Snapshot()
+	again := New()
+	if err := again.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	if after := countNodes(again.Tree()); after != before {
+		t.Fatalf("%d nodes before saving, %d after loading", before, after)
+	}
+}

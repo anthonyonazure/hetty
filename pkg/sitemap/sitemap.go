@@ -239,17 +239,25 @@ func (s *Store) setURL(n *node, u string) {
 	n.url = u
 }
 
-// clip keeps at most max bytes of v, cut on a UTF-8 boundary, as a fresh
-// copy (a slice of a long URL would keep all of it in memory) in valid UTF-8.
+// clip keeps at most max bytes of v, cut on a UTF-8 boundary, as a fresh copy
+// (a slice of a long URL would keep all of it in memory) in valid UTF-8. The
+// limit is applied after invalid bytes are replaced (which can lengthen the
+// text), so a clipped value clips to itself when a saved map is loaded.
 func clip(v string, max int) string {
-	if len(v) > max {
-		cut := max
-		for cut > 0 && !utf8.RuneStart(v[cut]) {
-			cut--
-		}
-		v = v[:cut]
+	v = validUTF8(cutRunes(v, max))
+	return strings.Clone(cutRunes(v, max))
+}
+
+// cutRunes keeps at most max bytes of v, cut where a character starts.
+func cutRunes(v string, max int) string {
+	if len(v) <= max {
+		return v
 	}
-	return strings.Clone(validUTF8(v))
+	cut := max
+	for cut > 0 && !utf8.RuneStart(v[cut]) {
+		cut--
+	}
+	return v[:cut]
 }
 
 // validUTF8 replaces invalid UTF-8 bytes with the replacement character
