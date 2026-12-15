@@ -212,6 +212,9 @@ func TestReadPathIsJudgedByWhereItPoints(t *testing.T) {
 	if got, err := ParseExtra("ffuf", "-w "+link); err == nil {
 		t.Errorf("symlink to a hidden file accepted: %v", got)
 	}
+	if got, err := ParseExtra("ffuf", "-w "+link+":FUZZ"); err == nil {
+		t.Errorf("symlink to a hidden file with a keyword suffix accepted: %v", got)
+	}
 	// An ordinary wordlist next to it is fine.
 	plain := filepath.Join(dir, "common.txt")
 	if err := os.WriteFile(plain, []byte("admin\n"), 0o600); err != nil {
@@ -284,5 +287,31 @@ func TestValidate(t *testing.T) {
 	}
 	if err := c.Validate("no-such-tool", "", ""); err == nil {
 		t.Error("unknown tool accepted")
+	}
+}
+
+// Any tool given an existing local file or folder as its target gets the path
+// checks, not only the tools marked as path-driven.
+func TestExistingLocalTargetsGetPathChecks(t *testing.T) {
+	dir := t.TempDir()
+	hidden := filepath.Join(dir, ".aws")
+	if err := os.Mkdir(hidden, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"trivy-repo", "httpx", "cdncheck", "nuclei"} {
+		tl, _ := DefaultCatalog().Get(tool)
+		if _, err := buildArgs(tl, hidden, ""); !errors.Is(err, ErrRefused) {
+			t.Errorf("%s with target %s: err = %v, want a refusal", tool, hidden, err)
+		}
+		if _, err := buildArgs(tl, "/etc", ""); !errors.Is(err, ErrRefused) {
+			t.Errorf("%s with target /etc: err = %v, want a refusal", tool, err)
+		}
+	}
+	// Host names, URLs and CIDR ranges are not local paths.
+	tl, _ := DefaultCatalog().Get("httpx")
+	for _, target := range []string{"example.com", "https://example.com/.git/config", "10.0.0.0/24"} {
+		if _, err := buildArgs(tl, target, ""); err != nil {
+			t.Errorf("httpx with target %q: %v", target, err)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package exttool
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -351,22 +352,40 @@ var sensitiveRoots = []string{
 // cleaned and, when it exists, resolved through symlinks, so spellings such
 // as //proc, /./proc or /tmp/../proc are judged by where they really point.
 // Hidden files and folders (any part starting with a dot, such as ~/.ssh or
-// ~/.aws) and the sensitiveRoots are refused.
+// ~/.aws) and the sensitiveRoots are refused. Some tools accept a suffix after
+// the path (ffuf's "wordlist.txt:FUZZ"), so the part before the last colon is
+// judged too.
 func safeReadPath(p string) bool {
-	abs, err := filepath.Abs(filepath.Clean(p))
-	if err != nil {
-		return false
+	paths := []string{p}
+	if i := strings.LastIndex(p, ":"); i > 0 {
+		paths = append(paths, p[:i])
 	}
-	candidates := []string{abs}
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		candidates = append(candidates, real)
-	}
-	for _, c := range candidates {
-		if hasHiddenPart(c) || isSensitive(c) {
+	for _, path := range paths {
+		abs, err := filepath.Abs(filepath.Clean(path))
+		if err != nil {
 			return false
+		}
+		candidates := []string{abs}
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			candidates = append(candidates, real)
+		}
+		for _, c := range candidates {
+			if hasHiddenPart(c) || isSensitive(c) {
+				return false
+			}
 		}
 	}
 	return true
+}
+
+// isLocalPath reports whether target names an existing local file or folder
+// (and is not a URL). Many tools read a file when given one as their target.
+func isLocalPath(target string) bool {
+	if target == "" || strings.Contains(target, "://") {
+		return false
+	}
+	_, err := os.Lstat(target)
+	return err == nil
 }
 
 // hasHiddenPart reports whether any part of a cleaned path starts with a dot.
@@ -405,13 +424,15 @@ func CheckTarget(target string) error {
 	return nil
 }
 
-// checkToolTarget applies CheckTarget and, for tools whose target is a local
-// path (secret scanners, file-driven tools), the same rules as ReadPath values.
+// checkToolTarget applies CheckTarget and, when the target is a local path
+// (always for secret scanners and other file-driven tools, and for any tool
+// given an existing file or folder), the same rules as ReadPath values.
 func checkToolTarget(t Tool, target string) error {
 	if err := CheckTarget(target); err != nil {
 		return err
 	}
-	if t.TargetIsPath && strings.TrimSpace(target) != "" && !safeReadPath(strings.TrimSpace(target)) {
+	tt := strings.TrimSpace(target)
+	if tt != "" && (t.TargetIsPath || isLocalPath(tt)) && !safeReadPath(tt) {
 		return refuse("exttool: %s cannot read %q (hidden files and system folders are off limits)", t.Name, target)
 	}
 	return nil
