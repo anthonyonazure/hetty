@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -90,5 +91,36 @@ func TestWebSocketUpstreamCertificateIsVerified(t *testing.T) {
 	p.handleWebSocket(httptest.NewRecorder(), req)
 	if n := atomic.LoadInt32(&reached); n != 1 {
 		t.Fatalf("trusted upstream reached %d time(s), want 1", n)
+	}
+}
+
+// IPv6 upstreams are dialled and verified by their address, not by a
+// fragment of the bracketed host.
+func TestWebSocketUpstreamIPv6(t *testing.T) {
+	ln, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	var reached int32
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reached, 1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	upstream.Listener = ln
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(upstream.Certificate()) // valid for ::1
+	p := &Proxy{logger: log.NewNopLogger(), wsRootCAs: roots}
+	host := ln.Addr().String() // "[::1]:port"
+	req := httptest.NewRequest(http.MethodGet, "https://"+host+"/ws", nil)
+	req.Host = host
+	req.TLS = &tls.ConnectionState{}
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	p.handleWebSocket(httptest.NewRecorder(), req)
+	if n := atomic.LoadInt32(&reached); n != 1 {
+		t.Fatalf("trusted IPv6 upstream reached %d time(s), want 1", n)
 	}
 }

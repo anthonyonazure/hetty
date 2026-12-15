@@ -2,8 +2,12 @@ package vault
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -59,7 +63,17 @@ func TestCheckKey(t *testing.T) {
 			t.Errorf("CheckKey(%q): %v", good, err)
 		}
 	}
-	if _, err := Save(context.Background(), Config{Kind: "s3", Bucket: "b", Region: "r", AccessKey: "a", SecretKey: "s", Endpoint: "http://127.0.0.1:1"}, "../other/x", nil, ""); err == nil {
-		t.Error("Save accepted a ../ key for a cloud destination")
+	// For a cloud destination the key is refused before any request is sent.
+	var requests int32
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+	}))
+	defer store.Close()
+	_, err := Save(context.Background(), Config{Kind: "s3", Bucket: "b", Region: "r", AccessKey: "a", SecretKey: "s", Endpoint: store.URL}, "../other/x", nil, "")
+	if err == nil || !strings.Contains(err.Error(), "key") {
+		t.Errorf("Save with a ../ key for a cloud destination: err = %v, want a key error", err)
+	}
+	if n := atomic.LoadInt32(&requests); n != 0 {
+		t.Errorf("a refused key still sent %d request(s) to the cloud destination", n)
 	}
 }

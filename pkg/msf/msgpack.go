@@ -143,8 +143,9 @@ type decoder struct {
 const maxDepth = 64
 
 // enter checks that a collection claiming n entries, each at least minBytes
-// long, fits in the remaining input and is not nested too deeply. Lengths come
-// from the input, so they are checked before anything is allocated.
+// long, fits in the remaining input and is not nested too deeply, so obviously
+// truncated replies fail at once. Lengths come from the input, so they are
+// checked before anything is allocated.
 func (d *decoder) enter(n, minBytes int) error {
 	if n < 0 || n > (len(d.data)-d.pos)/minBytes {
 		return fmt.Errorf("msgpack: collection of %d entries exceeds the remaining data", n)
@@ -154,6 +155,18 @@ func (d *decoder) enter(n, minBytes int) error {
 	}
 	d.depth++
 	return nil
+}
+
+// initialCap is how much space to reserve up front for a collection; the
+// rest grows as entries are actually decoded. Nested collections can each
+// claim the same remaining input, so reserving the full claimed size at every
+// level would multiply memory use; reserving at most 1024 entries keeps it
+// proportional to what is actually decoded.
+func initialCap(n int) int {
+	if n > 1024 {
+		return 1024
+	}
+	return n
 }
 
 func (d *decoder) readByte() (byte, error) {
@@ -339,13 +352,13 @@ func (d *decoder) readArray(n int) (interface{}, error) {
 		return nil, err
 	}
 	defer func() { d.depth-- }()
-	out := make([]interface{}, n)
+	out := make([]interface{}, 0, initialCap(n))
 	for i := 0; i < n; i++ {
 		v, err := d.value()
 		if err != nil {
 			return nil, err
 		}
-		out[i] = v
+		out = append(out, v)
 	}
 	return out, nil
 }
@@ -355,7 +368,7 @@ func (d *decoder) readMap(n int) (interface{}, error) {
 		return nil, err
 	}
 	defer func() { d.depth-- }()
-	out := make(map[string]interface{}, n)
+	out := make(map[string]interface{}, initialCap(n))
 	for i := 0; i < n; i++ {
 		k, err := d.value()
 		if err != nil {

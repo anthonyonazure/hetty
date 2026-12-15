@@ -281,18 +281,30 @@ func inScope(rawURL string, seed *url.URL, opts Options) bool {
 	if err != nil {
 		return false
 	}
+	host := canonicalHost(u.Hostname())
 	if len(opts.AllowedHosts) > 0 {
 		for _, h := range opts.AllowedHosts {
-			if strings.EqualFold(u.Hostname(), h) {
+			if host == canonicalHost(h) {
 				return true
 			}
 		}
 		return false
 	}
 	if opts.SameHostOnly {
-		return strings.EqualFold(u.Hostname(), seed.Hostname())
+		return host == canonicalHost(seed.Hostname())
 	}
 	return true
+}
+
+// canonicalHost puts a host name in one spelling for scope comparisons: lower
+// case, without the DNS root dot, and IP literals in their standard form (so
+// "Example.com." matches "example.com" and "::0001" matches "::1").
+func canonicalHost(h string) string {
+	h = strings.TrimSuffix(strings.ToLower(strings.Trim(h, "[]")), ".")
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.String()
+	}
+	return h
 }
 
 func normalize(rawURL string) string {

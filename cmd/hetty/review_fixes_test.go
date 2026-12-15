@@ -66,3 +66,57 @@ func TestExposureWarnings(t *testing.T) {
 		t.Error("no warning for unverified Metasploit credentials sent off this machine")
 	}
 }
+
+// A trusted webhook that redirects must not get the alert re-sent elsewhere
+// (for example downgraded to plain HTTP).
+func TestAlertDoesNotFollowRedirects(t *testing.T) {
+	var plain int32
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&plain, 1)
+	}))
+	defer elsewhere.Close()
+	hook := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+"/hook", http.StatusTemporaryRedirect)
+	}))
+	defer hook.Close()
+
+	saved := alertHTTPClient
+	trusted := *hook.Client()
+	trusted.CheckRedirect = alertHTTPClient.CheckRedirect
+	trusted.Timeout = alertHTTPClient.Timeout
+	alertHTTPClient = &trusted
+	defer func() { alertHTTPClient = saved }()
+
+	sendAlert(monitor.Schedule{Name: "s", Target: "example.com", AlertURL: hook.URL + "/hooks/SECRET"},
+		monitor.Diff{Added: []string{"x"}})
+	if n := atomic.LoadInt32(&plain); n != 0 {
+		t.Fatal("alert followed a redirect to another address")
+	}
+}
+
+func TestMetasploitPlainHTTPWarning(t *testing.T) {
+	for _, insecure := range []bool{true, false} {
+		if msfInsecureWarning("http://10.0.0.5:55553/api/", insecure) == "" {
+			t.Errorf("no warning for plain-HTTP Metasploit credentials off this machine (insecure=%v)", insecure)
+		}
+	}
+	if msfInsecureWarning("http://127.0.0.1:55553/api/", true) != "" {
+		t.Error("warning for a loopback Metasploit endpoint")
+	}
+}
+
+// Snapshot folder names stay short for long IDs and distinct for schedules
+// whose IDs and names look alike once cleaned.
+func TestMonitorSnapshotKeyBoundedAndDistinct(t *testing.T) {
+	long := monitorSnapshotKey(monitor.Schedule{ID: strings.Repeat("x", 500), Name: strings.Repeat("n", 500)}, time.Unix(0, 0))
+	for _, part := range strings.Split(long, "/") {
+		if len(part) > 100 {
+			t.Errorf("key part of %d characters: %q", len(part), part)
+		}
+	}
+	a := monitorSnapshotKey(monitor.Schedule{ID: "a/b", Name: "x y"}, time.Unix(0, 0))
+	b := monitorSnapshotKey(monitor.Schedule{ID: "a_b", Name: "x_y"}, time.Unix(0, 0))
+	if a == b {
+		t.Errorf("different schedules share the snapshot key %q", a)
+	}
+}

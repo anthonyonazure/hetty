@@ -243,14 +243,23 @@ func plaintextExposureWarning(listenHost, authToken string) string {
 		"or keep the default loopback address."
 }
 
-// msfInsecureWarning flags Metasploit RPC credentials sent, without
-// certificate verification, to an address that is not on this machine.
+// msfInsecureWarning flags Metasploit RPC credentials sent to an address that
+// is not on this machine either unencrypted (http://) or without certificate
+// verification (--msf-insecure).
 func msfInsecureWarning(msfURL string, insecure bool) string {
-	if msfURL == "" || !insecure {
+	if msfURL == "" {
 		return ""
 	}
 	u, err := url.Parse(msfURL)
 	if err != nil || isLoopbackHost(u.Hostname()) {
+		return ""
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return fmt.Sprintf("The Metasploit RPC username and password are sent to %s over plain HTTP. Anyone on "+
+			"the network path could read them; use an SSH tunnel to a loopback msfrpcd, or https with a trusted "+
+			"certificate.", u.Host)
+	}
+	if !insecure {
 		return ""
 	}
 	return fmt.Sprintf("The Metasploit RPC username and password are sent to %s without certificate verification "+
