@@ -106,6 +106,7 @@ func TestWebSocketUpstreamIPv6(t *testing.T) {
 		atomic.AddInt32(&reached, 1)
 		w.WriteHeader(http.StatusBadRequest)
 	}))
+	_ = upstream.Listener.Close() // replaced by the IPv6 listener below
 	upstream.Listener = ln
 	upstream.StartTLS()
 	defer upstream.Close()

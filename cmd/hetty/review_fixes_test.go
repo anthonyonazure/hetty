@@ -70,12 +70,13 @@ func TestExposureWarnings(t *testing.T) {
 // A trusted webhook that redirects must not get the alert re-sent elsewhere
 // (for example downgraded to plain HTTP).
 func TestAlertDoesNotFollowRedirects(t *testing.T) {
-	var plain int32
+	var plain, hookHits int32
 	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&plain, 1)
 	}))
 	defer elsewhere.Close()
 	hook := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hookHits, 1)
 		http.Redirect(w, r, elsewhere.URL+"/hook", http.StatusTemporaryRedirect)
 	}))
 	defer hook.Close()
@@ -89,6 +90,9 @@ func TestAlertDoesNotFollowRedirects(t *testing.T) {
 
 	sendAlert(monitor.Schedule{Name: "s", Target: "example.com", AlertURL: hook.URL + "/hooks/SECRET"},
 		monitor.Diff{Added: []string{"x"}})
+	if n := atomic.LoadInt32(&hookHits); n != 1 {
+		t.Fatalf("webhook received %d request(s), want 1, so the redirect was never exercised", n)
+	}
 	if n := atomic.LoadInt32(&plain); n != 0 {
 		t.Fatal("alert followed a redirect to another address")
 	}
