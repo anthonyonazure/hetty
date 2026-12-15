@@ -2,6 +2,7 @@ package ext
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
 	"net/http"
 	"net/url"
@@ -457,5 +458,46 @@ func TestLateRegistrationsKeepTheirOrder(t *testing.T) {
 	time.Sleep(100 * time.Millisecond) // let any stragglers land
 	if got, _ := in.processor("ext:test:p")(""); got != "49" {
 		t.Fatalf("the processor in use is version %q, want the last one registered (49)", got)
+	}
+}
+
+// fill counts array slots at what they cost in memory, and fill and join stop
+// on their own once the call is over its limits (an interrupt cannot reach a
+// loop running in Go).
+func TestFillAndJoinStopWhenTheCallIsOver(t *testing.T) {
+	saved := maxBuiltResult
+	maxBuiltResult = 1 << 20
+	t.Cleanup(func() { maxBuiltResult = saved })
+	e, _ := newTestEngine(t, Config{})
+	x := mustLoad(t, e, `var r = {};
+try { new Array(100000).fill(0); r.bigFill = "built"; } catch (e) { r.bigFill = String(e); }
+try { new Array(1000).fill(0); r.smallFill = "built"; } catch (e) { r.smallFill = String(e); }`)
+	x.mu.Lock()
+	r := x.vm.Get("r").Export().(map[string]interface{})
+	x.mu.Unlock()
+	if !strings.Contains(fmt.Sprint(r["bigFill"]), "size limit") || r["smallFill"] != "built" {
+		t.Fatalf("fill item limit: %v", r)
+	}
+
+	// As if the watchdog had just fired: the call's context is over.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	x.mu.Lock()
+	x.callCtx = ctx
+	_, err := x.vm.RunString(`var o = {length: 50000}, a = new Array(50000), out = {};
+try { Array.prototype.fill.call(o, 0); out.fill = "finished"; } catch (e) { out.fill = String(e); }
+out.filled = Object.keys(o).length - 1;
+try { a.join("x"); out.join = "finished"; } catch (e) { out.join = String(e); }`)
+	out := x.vm.Get("out").Export().(map[string]interface{})
+	x.callCtx = nil
+	x.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fmt.Sprint(out["fill"]), "stopped") || !strings.Contains(fmt.Sprint(out["join"]), "stopped") {
+		t.Fatalf("fill and join kept going after the call was over: %v", out)
+	}
+	if n, _ := out["filled"].(int64); n >= 50000 {
+		t.Fatalf("fill wrote %d slots after the call was over", n)
 	}
 }

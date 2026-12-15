@@ -242,7 +242,10 @@ func (e *Engine) load(path string) (*Extension, error) {
 
 	ext.vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
 	ext.vm.SetMaxCallStackSize(maxCallDepth)
-	limitBuiltins(ext.vm)
+	limitBuiltins(ext.vm, func() bool {
+		// Same goroutine as the call: callCtx is only set by guard around it.
+		return ext.callCtx != nil && ext.callCtx.Err() != nil
+	})
 
 	installHostAPI(e, ext)
 

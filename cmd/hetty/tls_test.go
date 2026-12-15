@@ -324,3 +324,22 @@ func TestTemporaryAcceptErrorsAreRetried(t *testing.T) {
 	}
 	res.Body.Close()
 }
+
+// A TLS handshake that starts and then stalls is given up on, instead of
+// holding a connection open for ever.
+func TestStalledHandshakesAreDropped(t *testing.T) {
+	saved := handshakeTimeout
+	handshakeTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { handshakeTimeout = saved })
+	s := newTLSTestServer(t, false, "")
+	conn, err := net.Dial("tcp", s.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte{0x16, 0x03, 0x01}) // the start of a handshake, then nothing
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.Copy(io.Discard, conn); err != nil && isTimeout(err) {
+		t.Fatal("a stalled handshake kept its connection open")
+	}
+}

@@ -33,6 +33,8 @@ var (
 	heapBudget uint64 = 256 << 20
 	// watchInterval is how often a running call is checked.
 	watchInterval = 5 * time.Millisecond
+	// bytesPerItem is roughly what one array slot costs, for fill.
+	bytesPerItem = 16.0
 	// maxBuiltResult bounds the strings and arrays a single built-in call
 	// (repeat, padStart, padEnd, join, fill) may produce: those build their
 	// result in one step that no interrupt can stop.
@@ -167,9 +169,18 @@ func inertError(v interface{}) (err error) {
 // check, and hand those to the original; join and fill are done here,
 // counting the real result before adding to it. Sizes are in UTF-16 code
 // units, as JavaScript counts them.
-func limitBuiltins(vm *goja.Runtime) {
+//
+// fill and join loop in Go, where an interrupt cannot reach, so they stop on
+// their own every few thousand steps once cancelled reports that the call is
+// over its limits.
+func limitBuiltins(vm *goja.Runtime, cancelled func() bool) {
 	tooBig := func(name string) {
 		panic(vm.NewTypeError(fmt.Sprintf("%s: the result would be over %d, the extension size limit", name, maxBuiltResult)))
+	}
+	checkStop := func(name string, i int64) {
+		if i&4095 == 0 && cancelled() {
+			panic(vm.NewTypeError(name + ": stopped, the call went over its limits"))
+		}
 	}
 	over := func(n float64) bool { return n > float64(maxBuiltResult) || math.IsNaN(n) }
 	proto := func(name string) *goja.Object {
@@ -264,10 +275,13 @@ func limitBuiltins(vm *goja.Runtime) {
 		n := length(o)
 		value := c.Argument(0)
 		start, end := relative(c.Argument(1), n, 0), relative(c.Argument(2), n, n)
-		if over(float64(end - start)) {
+		// Each slot costs Hetty about 16 bytes, so count items against the
+		// size limit accordingly.
+		if over(float64(end-start) * bytesPerItem) {
 			tooBig("fill")
 		}
 		for i := start; i < end; i++ {
+			checkStop("fill", i-start)
 			if err := o.Set(strconv.FormatInt(i, 10), value); err != nil {
 				panic(err)
 			}
@@ -293,6 +307,7 @@ func limitBuiltins(vm *goja.Runtime) {
 		var b goja.StringBuilder
 		size := 0
 		for i := int64(0); i < n; i++ {
+			checkStop("join", i)
 			if i > 0 {
 				if over(float64(size + sep.Length())) {
 					tooBig("join")

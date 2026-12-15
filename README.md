@@ -511,8 +511,9 @@ Read these before you rely on the fork.
   over, or whose call grows Hetty's memory by more than 256 MB, is stopped
   until you reload extensions; a hook stopped part way changes nothing.
   Built-ins that make a big string or array in one step (`repeat`,
-  `padStart`, `padEnd`, `join`, `fill`) refuse results over 16 MB, and each
-  extension's store holds at most 4 MB. The JavaScript engine has no memory
+  `padStart`, `padEnd`, `join`, `fill`) refuse results over 16 MB (for
+  `fill`, about a million items), and each extension's store holds at most
+  4 MB. The JavaScript engine has no memory
   limit of its own, so the memory check is approximate: it watches Hetty as a
   whole, and other one-step built-ins (a large typed array, say) can still
   allocate before the extension is stopped. Install only extensions you trust.

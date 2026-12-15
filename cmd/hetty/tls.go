@@ -23,6 +23,9 @@ const tlsRecordHandshake = 0x16
 // gives up on it.
 var sniffTimeout = 30 * time.Second
 
+// handshakeTimeout bounds a TLS handshake.
+var handshakeTimeout = 15 * time.Second
+
 // maxAdminCerts bounds the admin certificate cache.
 const maxAdminCerts = 64
 
@@ -111,7 +114,16 @@ func (l *sniffListener) classify(c net.Conn) {
 	}
 	var out net.Conn = &peekedConn{Conn: c, r: br}
 	if first[0] == tlsRecordHandshake {
-		out = tls.Server(out, l.tlsConfig)
+		// The handshake is done here, within a time limit: the HTTP server
+		// would wait on a stalled one for ever.
+		tc := tls.Server(out, l.tlsConfig)
+		_ = c.SetDeadline(time.Now().Add(handshakeTimeout))
+		if err := tc.Handshake(); err != nil {
+			c.Close()
+			return
+		}
+		_ = c.SetDeadline(time.Time{})
+		out = tc
 	}
 	select {
 	case l.conns <- out:

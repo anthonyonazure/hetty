@@ -45,7 +45,8 @@ Extensions run inside Hetty, so Hetty keeps them in bounds:
   is approximate (it watches Hetty as a whole).
 - An extension that goes over a limit is stopped until extensions are
   reloaded. A hook stopped part way changes nothing.
-- `repeat`, `padStart`, `padEnd`, `join` and `fill` refuse results over 16 MB.
+- `repeat`, `padStart`, `padEnd`, `join` and `fill` refuse results over 16 MB
+  (for `fill`, about a million items).
 - `hetty.store` holds at most 10,000 keys and 4 MB per extension, `hetty.history`
   returns at most 1,000 items, and log lines are cut at 4 KB.
 
