@@ -185,9 +185,13 @@ func (s *Store) pruneConnections() {
 	for _, c := range s.conns {
 		byAge = append(byAge, c)
 	}
-	// Oldest first; IDs are fixed-width sequence numbers, so they break ties
-	// between connections opened within the same clock tick.
+	// Closed connections go before open ones, then oldest first; IDs are
+	// fixed-width sequence numbers, so they break ties between connections
+	// opened within the same clock tick.
 	sort.Slice(byAge, func(i, j int) bool {
+		if byAge[i].Closed != byAge[j].Closed {
+			return byAge[i].Closed
+		}
 		if !byAge[i].OpenedAt.Equal(byAge[j].OpenedAt) {
 			return byAge[i].OpenedAt.Before(byAge[j].OpenedAt)
 		}

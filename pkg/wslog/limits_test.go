@@ -103,6 +103,32 @@ func TestClosedEmptyAndExcessConnectionsArePruned(t *testing.T) {
 	}
 }
 
+// Over the connection cap, closed connections are forgotten before open
+// ones, however old the open ones are.
+func TestClosedConnectionsArePrunedBeforeOpenOnes(t *testing.T) {
+	withLimits(t, 1<<10, 1<<20, 100, 3)
+	s := New()
+	longLived := s.Open("ws://long-lived/")
+	var closed []string
+	for i := 0; i < 3; i++ {
+		id := s.Open("ws://short/")
+		s.LogMessage(id, "ws://short/", false, "text", "x", false, 1)
+		s.Close(id)
+		closed = append(closed, id)
+	}
+	newest := s.Open("ws://newest/")
+	kept := map[string]bool{}
+	for _, c := range s.Connections() {
+		kept[c.ID] = true
+	}
+	if !kept[longLived] || !kept[newest] {
+		t.Fatalf("an open connection was dropped while closed ones were kept: kept %v", kept)
+	}
+	if kept[closed[0]] || !kept[closed[2]] {
+		t.Fatalf("the oldest closed connection should go first: kept %v", kept)
+	}
+}
+
 // History saved before these limits existed is brought within them on load.
 func TestRestoreAppliesLimits(t *testing.T) {
 	withLimits(t, 1<<20, 1<<20, 1<<20, 100)
