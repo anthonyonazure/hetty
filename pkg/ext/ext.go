@@ -33,9 +33,6 @@ type Config struct {
 	ScanService *scan.Service
 	// Logger is used for extension logging and load diagnostics.
 	Logger log.Logger
-	// HTTPClient is used by hetty.send(). Defaults to http.DefaultClient.
-	HTTPClient *http.Client
-
 	// Store backs hetty.store (persistence). May be nil to disable it.
 	Store *Store
 	// History backs hetty.history(). May be nil.
@@ -46,6 +43,21 @@ type Config struct {
 	Collab CollabProvider
 	// Intruder backs hetty.registerPayloadGenerator/Processor. May be nil.
 	Intruder PayloadRegistry
+
+	// Where hetty.send may go, besides the host of the request an extension
+	// is handling (see send.go). AllowedHosts are host names or
+	// "*.example.com" patterns; InScope reports whether the project scope
+	// covers a request (may be nil); HettyAddr is Hetty's own listening
+	// address, which is never reachable.
+	AllowedHosts []string
+	InScope      func(*http.Request) bool
+	HettyAddr    string
+}
+
+// CheckAllowedHosts validates an --ext-allowed-hosts list.
+func CheckAllowedHosts(hosts []string) error {
+	_, err := newSendPolicy(Config{AllowedHosts: hosts})
+	return err
 }
 
 // Engine loads and manages JavaScript extensions.
@@ -54,6 +66,7 @@ type Engine struct {
 	scan       *scan.Service
 	logger     log.Logger
 	httpClient *http.Client
+	policy     *sendPolicy
 
 	store    *Store
 	history  HistoryProvider
@@ -68,24 +81,29 @@ type Engine struct {
 // NewEngine returns a new, empty Engine. Call LoadAll to load extensions.
 func NewEngine(cfg Config) *Engine {
 	e := &Engine{
-		dir:        cfg.Dir,
-		scan:       cfg.ScanService,
-		logger:     cfg.Logger,
-		httpClient: cfg.HTTPClient,
-		store:      cfg.Store,
-		history:    cfg.History,
-		sitemap:    cfg.Sitemap,
-		collab:     cfg.Collab,
-		intruder:   cfg.Intruder,
+		dir:      cfg.Dir,
+		scan:     cfg.ScanService,
+		logger:   cfg.Logger,
+		store:    cfg.Store,
+		history:  cfg.History,
+		sitemap:  cfg.Sitemap,
+		collab:   cfg.Collab,
+		intruder: cfg.Intruder,
 	}
 
 	if e.logger == nil {
 		e.logger = log.NewNopLogger()
 	}
 
-	if e.httpClient == nil {
-		e.httpClient = http.DefaultClient
+	policy, err := newSendPolicy(cfg)
+	if err != nil {
+		e.logger.Errorw("Ignoring the extension allowed hosts.", "error", err)
+		policy, _ = newSendPolicy(Config{InScope: cfg.InScope, HettyAddr: cfg.HettyAddr})
 	}
+	e.policy = policy
+
+	// Always the checked client: hetty.send's rules are not configurable away.
+	e.httpClient = newSendClient(policy)
 
 	return e
 }
@@ -131,6 +149,9 @@ type Info struct {
 	ActiveChecks  int    `json:"activeChecks"`
 	PassiveChecks int    `json:"passiveChecks"`
 	Error         string `json:"error,omitempty"`
+	// Stopped names the limit ("time" or "memory") the extension went over,
+	// after which it does nothing until extensions are reloaded.
+	Stopped string `json:"stopped,omitempty"`
 }
 
 // LoadAll loads (or reloads) every `*.js` file in the configured directory. It
@@ -220,12 +241,33 @@ func (e *Engine) load(path string) (*Extension, error) {
 	}
 
 	ext.vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
+	ext.vm.SetMaxCallStackSize(maxCallDepth)
+	limitBuiltins(ext.vm, func() bool {
+		// Same goroutine as the call: callCtx is only set by guard around it.
+		return ext.callCtx != nil && ext.callCtx.Err() != nil
+	})
 
 	installHostAPI(e, ext)
 
-	if _, err := ext.vm.RunScript(filepath.Base(path), string(src)); err != nil {
+	ext.mu.Lock()
+	err = ext.guard(loadTimeout, func(context.Context) error {
+		_, err := ext.vm.RunScript(filepath.Base(path), string(src))
+		return err
+	})
+	if err != nil {
+		ext.publish = nil
+		ext.mu.Unlock()
 		return nil, fmt.Errorf("eval: %w", err)
 	}
+	// Only a fully loaded extension is handed to callers outside this engine,
+	// and only after its lock is released: another part of Hetty taking its
+	// own lock and then this extension's must never wait on the reverse.
+	// The queue is drained here, before load returns and in order; anything
+	// registered meanwhile joins the same queue (see register).
+	ext.loaded = true
+	ext.publishing = true
+	ext.mu.Unlock()
+	ext.publishQueued()
 
 	return ext, nil
 }

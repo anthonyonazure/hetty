@@ -21,9 +21,7 @@ type sweepCommand struct {
 	mode       string
 	fullPorts  bool
 	exploit    bool
-	msfURL     string
-	msfUser    string
-	msfPass    string
+	msf        msfFlags
 }
 
 // newSweepCommand returns the `hetty sweep` subcommand: a headless Sn1per-style
@@ -35,9 +33,7 @@ func newSweepCommand() *ffcli.Command {
 	fs.StringVar(&c.mode, "mode", "full", "Scan mode: recon | web | full | nuke.")
 	fs.BoolVar(&c.fullPorts, "full-ports", false, "Scan ports 1-1024 instead of the top 100.")
 	fs.BoolVar(&c.exploit, "exploit", false, "Allow auto-exploitation in nuke mode (requires --msf-url).")
-	fs.StringVar(&c.msfURL, "msf-url", "", "Metasploit RPC endpoint (for nuke mode).")
-	fs.StringVar(&c.msfUser, "msf-user", "msf", "Metasploit RPC username.")
-	fs.StringVar(&c.msfPass, "msf-pass", "", "Metasploit RPC password.")
+	c.msf.register(fs, "Metasploit RPC endpoint (for nuke mode).")
 
 	return &ffcli.Command{
 		Name:       "sweep",
@@ -69,7 +65,14 @@ func (c *sweepCommand) Exec(ctx context.Context, _ []string) error {
 	scanService := scan.NewService(scan.Config{Repository: newMemScanRepo()})
 	tmplEngine := template.New()
 	templates := template.Builtins()
-	msfClient := msf.New(msf.Config{URL: c.msfURL, User: c.msfUser, Pass: c.msfPass, Insecure: true})
+	msfCfg, err := c.msf.config()
+	if err != nil {
+		return fmt.Errorf("hetty sweep: %w", err)
+	}
+	if w := msfInsecureWarning(c.msf.url, c.msf.insecure); w != "" {
+		fmt.Fprintln(os.Stderr, "Warning: "+w)
+	}
+	msfClient := msf.New(msfCfg)
 
 	engine := asm.New(newASMToolbox(recon.New(), scanService, tmplEngine, templates, msfClient))
 	ws := &asm.Workspace{Name: "sweep", Targets: targets}

@@ -111,13 +111,12 @@ type HettyCommand struct {
 	aiModel     string
 	upstream    string
 	shodanKey   string
-	msfURL      string
-	msfUser     string
-	msfPass     string
-	msfInsecure bool
+	msf         msfFlags
 	authToken   string
 	allowedOrigins string
 	insecureNoAuth bool
+	extAllowed     string
+	tls            bool
 }
 
 func NewHettyCommand() (*ffcli.Command, *Config) {
@@ -144,15 +143,18 @@ func NewHettyCommand() (*ffcli.Command, *Config) {
 	fs.StringVar(&cmd.upstream, "upstream-proxy", "",
 		"Route outbound traffic through an upstream proxy (http://, https:// or socks5:// URL). Disabled when empty.")
 	fs.StringVar(&cmd.shodanKey, "shodan-key", "", "Shodan API key for OSINT host lookups. Falls back to SHODAN_API_KEY.")
-	fs.StringVar(&cmd.msfURL, "msf-url", "", "Metasploit RPC endpoint for auto-exploitation, e.g. https://127.0.0.1:55553/api/. Disabled when empty.")
-	fs.StringVar(&cmd.msfUser, "msf-user", "msf", "Metasploit RPC username.")
-	fs.StringVar(&cmd.msfPass, "msf-pass", "", "Metasploit RPC password.")
-	fs.BoolVar(&cmd.msfInsecure, "msf-insecure", true, "Skip TLS verification for the Metasploit RPC endpoint (self-signed by default).")
+	cmd.msf.register(fs, "Metasploit RPC endpoint for auto-exploitation, e.g. https://127.0.0.1:55553/api/. Disabled when empty.")
 	fs.StringVar(&cmd.allowedOrigins, "allowed-origins", "",
 		"Comma-separated extra origins (e.g. \"http://hetty.lan:8080\") the admin UI and API accept, for reaching Hetty under a DNS name or from a dev server.")
 	fs.BoolVar(&cmd.insecureNoAuth, "insecure-no-auth", false,
 		"Allow listening on a non-loopback address without --auth-token. Anyone who can reach the port can then drive Hetty.")
 	fs.StringVar(&cmd.authToken, "auth-token", "", "Require this token (HTTP Basic password, Bearer, or X-Hetty-Token) for the admin UI + API. Recommended when binding to a non-localhost address.")
+	fs.BoolVar(&cmd.tls, "tls", false,
+		"Also serve the admin UI and API over HTTPS on the same port, with a certificate from Hetty's CA. "+
+			"Requests from other machines must then use HTTPS; the proxy is unchanged.")
+	fs.StringVar(&cmd.extAllowed, "ext-allowed-hosts", "",
+		"Comma-separated hosts (example.com, *.example.com) extensions may send requests to, besides the host of the request "+
+			"they are handling and hosts in the project scope.")
 
 	cmd.config.RegisterFlags(fs)
 
@@ -193,10 +195,10 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 	if cmd.insecureNoAuth && cmd.authToken == "" && !isLoopbackHost(listenHost) {
 		mainLogger.Warn(fmt.Sprintf("Hetty is reachable on %v without a token (--insecure-no-auth).", cmd.addr))
 	}
-	if w := plaintextExposureWarning(listenHost, cmd.authToken); w != "" {
+	if w := plaintextExposureWarning(listenHost, cmd.authToken, cmd.tls); w != "" {
 		mainLogger.Warn(w)
 	}
-	if w := msfInsecureWarning(cmd.msfURL, cmd.msfInsecure); w != "" {
+	if w := msfInsecureWarning(cmd.msf.url, cmd.msf.insecure); w != "" {
 		mainLogger.Warn(w)
 	}
 
@@ -226,6 +228,14 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 	caCert, caKey, err := proxy.LoadOrCreateCA(caKeyFile, caCertFile)
 	if err != nil {
 		cmd.config.logger.Fatal("Failed to load or create CA key pair.", zap.Error(err))
+	}
+
+	// With --tls, the admin interface's own certificates come from the same CA.
+	var adminCerts *proxy.CertConfig
+	if cmd.tls {
+		if adminCerts, err = proxy.NewCertConfig(caCert, caKey); err != nil {
+			cmd.config.logger.Fatal("Failed to set up HTTPS.", zap.Error(err))
+		}
 	}
 
 	dbLogger := cmd.config.logger.Named("boltdb").Sugar()
@@ -339,7 +349,11 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 		shodanKey = os.Getenv("SHODAN_API_KEY")
 	}
 	shodanClient := osint.New(shodanKey)
-	msfClient := msf.New(msf.Config{URL: cmd.msfURL, User: cmd.msfUser, Pass: cmd.msfPass, Insecure: cmd.msfInsecure})
+	msfCfg, err := cmd.msf.config()
+	if err != nil {
+		mainLogger.Fatal("Invalid Metasploit settings.", zap.Error(err))
+	}
+	msfClient := msf.New(msfCfg)
 	if msfClient.Enabled() {
 		mainLogger.Info("Metasploit auto-exploitation (NUKE) enabled.")
 	}
@@ -415,6 +429,10 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 	if err != nil {
 		cmd.config.logger.Fatal("Failed to parse extensions dir.", zap.Error(err))
 	}
+	extAllowed := splitList(cmd.extAllowed)
+	if err := ext.CheckAllowedHosts(extAllowed); err != nil {
+		mainLogger.Fatal("Invalid --ext-allowed-hosts.", zap.Error(err))
+	}
 	extEngine := ext.NewEngine(ext.Config{
 		Dir:         extDir,
 		ScanService: scanService,
@@ -424,6 +442,13 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 		Sitemap:     &sitemapAdapter{store: sitemapStore},
 		Collab:      &collabAdapter{srv: collabServer},
 		Intruder:    intruderEngine,
+		// Where hetty.send may go: the host of the request being handled,
+		// these hosts, and the project scope; never Hetty itself.
+		AllowedHosts: extAllowed,
+		InScope: func(r *http.Request) bool {
+			return len(scope.Rules()) > 0 && scope.Match(r, nil)
+		},
+		HettyAddr: cmd.addr,
 	})
 	if _, err := extEngine.LoadAll(); err != nil {
 		mainLogger.Warn("Failed to load extensions.", zap.Error(err))
@@ -446,6 +471,7 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 		CAKey:         caKey,
 		Logger:        cmd.config.logger.Named("proxy").Sugar(),
 		UpstreamProxy: upstreamURL,
+		SelfAddr:      cmd.addr,
 	})
 	if err != nil {
 		cmd.config.logger.Fatal("Failed to create new proxy.", zap.Error(err))
@@ -487,6 +513,7 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 	if err != nil {
 		mainLogger.Fatal("Invalid admin access settings.", zap.Error(err))
 	}
+	guard.requireTLS = cmd.tls
 	adminRouter := newAdminSubrouter(router, listenHost, listenPort, guard, cmd.authToken)
 	if cmd.authToken != "" {
 		mainLogger.Info("Admin UI + API require an auth token (--auth-token).")
@@ -612,11 +639,24 @@ func (cmd *HettyCommand) Exec(ctx context.Context, _ []string) error {
 		ErrorLog:     zap.NewStdLog(cmd.config.logger.Named("http")),
 	}
 
+	ln, err := net.Listen("tcp", cmd.addr)
+	if err != nil {
+		mainLogger.Fatal("Failed to listen.", zap.Error(err))
+	}
+	startURL := url
+	if cmd.tls {
+		// HTTPS on the same port, next to plain HTTP (see tls.go).
+		ln = newSniffListener(ln, adminTLSConfig(adminCerts, guard))
+		startURL = "https" + url[len("http"):]
+		mainLogger.Info("The admin UI and API are also served over HTTPS (--tls); other machines must use it. " +
+			"Browsers trust it once Hetty's CA is installed (hetty cert install).")
+	}
+
 	go func() {
 		mainLogger.Info(fmt.Sprintf("Hetty (v%v) is running on %v ...", version, cmd.addr))
-		mainLogger.Info(fmt.Sprintf("\x1b[%dm%s\x1b[0m", uint8(32), "Get started at "+url))
+		mainLogger.Info(fmt.Sprintf("\x1b[%dm%s\x1b[0m", uint8(32), "Get started at "+startURL))
 
-		err := httpServer.ListenAndServe()
+		err := httpServer.Serve(ln)
 		if err != http.ErrServerClosed {
 			mainLogger.Fatal("HTTP server closed unexpected.", zap.Error(err))
 		}

@@ -40,6 +40,7 @@ type Proxy struct {
 	certConfig *CertConfig
 	handler    http.Handler
 	logger     log.Logger
+	selfPort   string // Hetty's own port, never dialled on this machine
 
 	// TODO: Add mutex for modifier funcs.
 	reqModifiers []RequestModifyMiddleware
@@ -61,6 +62,10 @@ type Config struct {
 	// HTTP, HTTPS, or SOCKS5 proxy (http://, https://, or socks5:// URL).
 	// When nil, the standard environment proxy (HTTP_PROXY/…) is used.
 	UpstreamProxy *url.URL
+
+	// SelfAddr is Hetty's own listening address (host:port). The proxy never
+	// connects back to that port on this machine.
+	SelfAddr string
 }
 
 // NewProxy returns a new Proxy.
@@ -86,12 +91,15 @@ func NewProxy(cfg Config) (*Proxy, error) {
 		proxyFunc = http.ProxyURL(cfg.UpstreamProxy)
 	}
 
+	p.selfPort = numericPort(cfg.SelfAddr)
+
 	transport := &http.Transport{
 		// Values taken from `http.DefaultTransport`.
 		Proxy: proxyFunc,
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
 			KeepAlive: 30 * time.Second,
+			Control:   selfGuard(p.selfPort),
 		}).DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
@@ -104,7 +112,7 @@ func NewProxy(cfg Config) (*Proxy, error) {
 	}
 
 	p.handler = &httputil.ReverseProxy{
-		Transport:      transport,
+		Transport:      selfCheckTransport{RoundTripper: transport, proxy: proxyFunc, port: p.selfPort},
 		Director:       p.modifyRequest,
 		ModifyResponse: p.modifyResponse,
 		ErrorHandler:   p.errorHandler,

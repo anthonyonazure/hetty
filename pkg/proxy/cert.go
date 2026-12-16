@@ -210,6 +210,12 @@ func (c *CertConfig) TLSConfig() *tls.Config {
 	}
 }
 
+// CertFor returns a certificate for hostname (a DNS name or an IP address),
+// signed by the CA and valid for a day.
+func (c *CertConfig) CertFor(hostname string) (*tls.Certificate, error) {
+	return c.cert(hostname)
+}
+
 func (c *CertConfig) cert(hostname string) (*tls.Certificate, error) {
 	// Remove the port if it exists.
 	host, _, err := net.SplitHostPort(hostname)
